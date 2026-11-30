@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AdoPrView;
 
 static class VideoTests
@@ -30,6 +31,35 @@ static class VideoTests
 
     public static async Task Run(Func<string, Func<Task>, Task> test)
     {
+        await test("Video context captures ADO deletes with absent item paths for pinned source tools", async () =>
+        {
+            foreach (var item in new[] {
+                """{"originalObjectId":"0000000000000000000000000000000000000000","path":null}""",
+                """{"originalObjectId":"0000000000000000000000000000000000000000","path":""}""",
+                """{"originalObjectId":"0000000000000000000000000000000000000000"}""",
+            })
+            {
+                using var f = new ExplainTests.Fixture {
+                    MissingAfterPath = "/RetryPolicy.cs",
+                    ChangeEntries = new JsonArray(new JsonObject {
+                        ["item"] = JsonNode.Parse(item), ["changeType"] = "delete", ["originalPath"] = "/RetryPolicy.cs",
+                    }),
+                };
+                using var context = await f.Service.GetVideoContextAsync(f.Pr.Key, default);
+                Check(context.Changes.Single() == new ExplainChange(0, "/RetryPolicy.cs", "/RetryPolicy.cs", "delete", false),
+                    "Video capture lost the deleted source inventory");
+                var start = f.Urls.Count;
+                Check((await context.ReadChangeAsync(0, default)).Contains("-public static class RetryPolicy"),
+                    "Video source tools could not inspect the deleted diff");
+                Check(f.Urls.Skip(start).Where(u => u.Contains("/items?")).All(u => u.Contains(ExplainTests.Fixture.Base)),
+                    "Video deleted diff fetched after-side content");
+                Check((await context.ReadFileAsync("/RetryPolicy.cs", "before", 1, default)).Contains("FromSeconds(2)"),
+                    "Video source tools lost pinned deleted source");
+                Check((await context.ReadFileAsync("/RetryPolicy.cs", "after", 1, default)).Contains("file not found at pinned commit"),
+                    "Video source tools invented deleted after-side content");
+                await context.VerifyAsync(default);
+            }
+        });
         await test("Video context rejects inactive hidden ignored and freshly drafted PRs before source inspection", async () =>
         {
             using var f = new ExplainTests.Fixture();
