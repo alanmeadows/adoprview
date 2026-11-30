@@ -215,6 +215,7 @@ static class PopPaneTests
                     var target = PopTarget.FromPr(Pr());
                     await pane.EnsureInitializedAsync();
                     var core = pane.Browser.CoreWebView2;
+                    Console.WriteLine("PoP fixture WebView2 runtime: " + core.Environment.BrowserVersionString);
                     await Navigate(core, () => pane.OpenAsync(target));
                     Check(!core.Settings.IsWebMessageEnabled && !core.Settings.AreHostObjectsAllowed && !core.Settings.AreDevToolsEnabled, "Remote page inherited privileged capabilities");
                     var message = new TaskCompletionSource();
@@ -248,10 +249,19 @@ static class PopPaneTests
                             Check(!popupView!.IsDisposed, "Popup disposed inside the WebView callback");
                             popupClosed.TrySetResult();
                         };
-                        await Navigate(core, async () =>
+                        try
                         {
-                            await child.ExecuteScriptAsync("setTimeout(() => { window.opener.location.replace('https://dev.azure.com/offline-return?code=SECRET-CODE'); window.close(); window.close(); }, 20);");
-                        }, expectedPage: "https://dev.azure.com/offline-return");
+                            await Navigate(core, async () =>
+                            {
+                                await child.ExecuteScriptAsync("setTimeout(() => { try { window.opener.location.replace('https://dev.azure.com/offline-return?code=SECRET-CODE'); window.close(); window.close(); } catch (e) { window.fixtureReturnError = e.name; } }, 20);");
+                            }, expectedPage: "https://dev.azure.com/offline-return");
+                        }
+                        catch (TimeoutException ex)
+                        {
+                            var stateJson = popupView!.IsDisposed ? "\"popup-disposed\"" :
+                                await child.ExecuteScriptAsync("JSON.stringify({opener:!!window.opener,error:window.fixtureReturnError || null})");
+                            throw new InvalidOperationException($"Synthetic opener return timed out in {state}: {stateJson}", ex);
+                        }
                         await popupClosed.Task.WaitAsync(TimeSpan.FromSeconds(15));
                         await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
                         Check(popupView!.IsDisposed && closeRequests == 0 && window.IsVisible &&
