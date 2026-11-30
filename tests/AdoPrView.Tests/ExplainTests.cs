@@ -282,7 +282,14 @@ static class ExplainTests
             Check(context.Coverage().Any(s => s.Contains("binary")), "Binary omission lost");
             f.Kind = "rename, edit"; f.OriginalPath = "/OldRetryPolicy.cs";
             using var rename = await f.Capture();
+            Check(rename.Changes[0].Path == "/RetryPolicy.cs" && rename.Changes[0].OriginalPath == "/OldRetryPolicy.cs",
+                "Rename collapsed its distinct before and after paths");
             Check((await rename.ReadChangeAsync(0, default)).Contains("--- /OldRetryPolicy.cs"), "Rename source path lost");
+            f.Kind = "delete";
+            using var originalDeletion = await f.Capture();
+            Check(originalDeletion.Changes[0].Path == "/RetryPolicy.cs" &&
+                (await originalDeletion.ReadChangeAsync(0, default)).Contains("--- /OldRetryPolicy.cs"),
+                "A populated deleted item path replaced the original before path");
             f.Kind = "delete"; f.OriginalPath = null;
             using var deletion = await f.Capture();
             var start = f.Urls.Count;
@@ -295,6 +302,66 @@ static class ExplainTests
             using var lfs = await f.Capture();
             await lfs.ReadChangeAsync(0, default);
             Check(lfs.Coverage().Any(s => s.Contains("Git LFS")), "LFS pointer treated as payload");
+        });
+        await test("Explain captures ADO deletes with absent item paths and preserves pinned deleted source", async () =>
+        {
+            foreach (var item in new[] {
+                """{"originalObjectId":"0000000000000000000000000000000000000000","path":null}""",
+                """{"originalObjectId":"0000000000000000000000000000000000000000","path":""}""",
+                """{"originalObjectId":"0000000000000000000000000000000000000000"}""",
+            })
+            {
+                using var f = new Fixture { MissingAfterPath = "/RetryPolicy.cs" };
+                f.ChangeEntries = new JsonArray(new JsonObject {
+                    ["item"] = JsonNode.Parse(item), ["changeType"] = "delete", ["originalPath"] = "/RetryPolicy.cs",
+                }, new JsonObject { ["item"] = new JsonObject { ["path"] = "/RetryPolicyTests.cs" }, ["changeType"] = "add" });
+                await using var service = new ExplainService(f.Service.GetExplainContextAsync, new Model(async (context, _, ct) =>
+                {
+                    Check(context.Changes.Count == 2 && context.Changes[0] == new ExplainChange(0, "/RetryPolicy.cs", "/RetryPolicy.cs", "delete", false),
+                        "Deleted entry was skipped or lost its inventory paths");
+                    var inventory = JsonNode.Parse(context.ListChanges(0))!["changes"]!.AsArray();
+                    Check(inventory[0]!["path"]!.GetValue<string>() == "/RetryPolicy.cs", "Model inventory lost the effective deleted path");
+                    var start = f.Urls.Count;
+                    var diff = await context.ReadChangeAsync(0, ct);
+                    var reads = f.Urls.Skip(start).Where(u => u.Contains("/items?")).ToArray();
+                    Check(diff.Contains("--- /RetryPolicy.cs @ " + Fixture.Base) && diff.Contains("+++ /RetryPolicy.cs @ " + Fixture.Source) &&
+                        diff.Contains("-public static class RetryPolicy") && !diff.Contains("+public") &&
+                        reads.Length == 2 && reads.All(u => u.Contains(Fixture.Base)), "Deletion diff read the wrong path or after content");
+                    Check((await context.ReadFileAsync("/RetryPolicy.cs", "before", 1, ct)).Contains("FromSeconds(2)"),
+                        "Pinned deleted source was unavailable");
+                    Check((await context.ReadFileAsync("/RetryPolicy.cs", "after", 1, ct)).Contains("file not found at pinned commit"),
+                        "Deleted after-side content was invented");
+                    await context.ReadChangeAsync(1, ct);
+                    return "The synthetic retry policy was deleted; the added tests were also inspected.";
+                }));
+                service.Start(f.Pr.Key);
+                var result = await Finish(service);
+                Check(result.Status == "completed" && result.Output.Contains("synthetic retry policy was deleted"),
+                    "Explain failed before completing deleted-source capture: " + result.Message);
+            }
+        });
+        await test("Explain deleted path fallback rejects malformed deletes regular changes and renames", async () =>
+        {
+            var invalidPaths = new[] { "relative.cs", "/../x", "/a/./b", "//host/x", "/a\\b", "/x?query", "/x#fragment" };
+            var cases = new List<(string Kind, string? Path, string? Original)> {
+                ("delete", null, null), ("delete", "", ""),
+                ("edit", null, "/RetryPolicy.cs"), ("add", "", "/RetryPolicy.cs"),
+                ("rename", null, "/OldRetryPolicy.cs"), ("rename, edit", "", "/OldRetryPolicy.cs"),
+                ("notdelete", null, "/RetryPolicy.cs"),
+            };
+            cases.AddRange(invalidPaths.Select(path => ("delete", (string?)null, (string?)path)));
+            cases.AddRange(invalidPaths.Select(path => ("delete", (string?)path, (string?)"/RetryPolicy.cs")));
+            cases.AddRange(invalidPaths.Select(path => ("delete", (string?)"/RetryPolicy.cs", (string?)path)));
+            foreach (var (kind, path, original) in cases)
+            {
+                using var f = new Fixture {
+                    ChangeEntries = new JsonArray(new JsonObject {
+                        ["item"] = new JsonObject { ["path"] = path }, ["changeType"] = kind, ["originalPath"] = original,
+                    }),
+                };
+                await Throws<ArgumentException>(async () => { using var unused = await f.Capture(); });
+                Check(!f.Urls.Any(u => u.Contains("/items?")), "Malformed capture reached a source read");
+            }
         });
         await test("Explain rejects swapped PR/repository/project/fork identities before any file read", async () =>
         {
@@ -622,6 +689,8 @@ static class ExplainTests
         readonly AdoClient _ado;
         readonly bool _dependencyOnly;
         public Func<HttpRequestMessage, HttpResponseMessage?>? AdditionalResponse;
+        public JsonArray? ChangeEntries;
+        public string? MissingAfterPath;
         public string? Mismatch, OriginalPath, ContentOverride, TargetPreview, SourceHead, TargetHead;
         public string Kind = "edit";
         public string FreshStatus = "active";
@@ -672,6 +741,10 @@ static class ExplainTests
             else if (uri.AbsolutePath.EndsWith("/iterations/4")) result = iteration;
             else if (uri.AbsolutePath.EndsWith("/changes"))
             {
+                if (ChangeEntries is not null)
+                    return new(HttpStatusCode.OK) { Content = new StringContent(new JsonObject {
+                        ["changeEntries"] = ChangeEntries.DeepClone(), ["nextSkip"] = 0,
+                    }.ToJsonString()) };
                 var second = url.Contains("$skip=2");
                 var entries = new object[]
                 {
@@ -701,6 +774,8 @@ static class ExplainTests
                     return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(result), Encoding.UTF8, "application/json") };
                 }
                 var path = query["path"];
+                if (path == MissingAfterPath && commit == Source)
+                    return new(HttpStatusCode.NotFound) { Content = new StringContent("""{"message":"synthetic deleted path not found"}""") };
                 string? content = path switch
                 {
                     "/README.md" => _dependencyOnly

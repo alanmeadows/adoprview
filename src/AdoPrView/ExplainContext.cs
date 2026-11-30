@@ -134,10 +134,14 @@ internal sealed class ExplainContext : IDisposable
             foreach (var entry in entries)
             {
                 if (entry is null) throw new InvalidDataException("ADO returned an empty change entry.");
-                var path = ValidatePath(S(entry["item"]?["path"]));
+                var kind = S(entry["changeType"]);
+                var path = S(entry["item"]?["path"]);
                 var original = S(entry["originalPath"]);
                 if (original.Length > 0) original = ValidatePath(original);
-                changes.Add(new(changes.Count, path, original.Length == 0 ? null : original, S(entry["changeType"]),
+                if (path.Length == 0 && kind.Split(',').Any(k => k.Trim().Equals("delete", StringComparison.OrdinalIgnoreCase)))
+                    path = original;
+                path = ValidatePath(path);
+                changes.Add(new(changes.Count, path, original.Length == 0 ? null : original, kind,
                     entry["item"]?["isFolder"]?.GetValue<bool>() == true || S(entry["item"]?["gitObjectType"]) == "tree"));
                 if (changes.Count == MaxChanges) break;
             }
