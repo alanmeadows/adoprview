@@ -205,7 +205,16 @@ static class PopPaneTests
                     e.Response = core.Environment.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(html)), error ? 503 : 200, error ? "Unavailable" : "OK", "Content-Type: text/html; charset=utf-8");
                 };
                 core.NewWindowRequested += (_, e) => Check(e.Handled, "Popup escaped into an external window");
-                if (surfaces.Count > 1) core.NavigationCompleted += (_, _) => popupReady.TrySetResult(core);
+                if (surfaces.Count > 1)
+                {
+                    var ready = popupReady;
+                    core.NavigationCompleted += (_, e) =>
+                    {
+                        if (core.Source != "https://login.microsoftonline.com/offline-popup") return;
+                        if (e.IsSuccess && e.HttpStatusCode == 200) ready.TrySetResult(core);
+                        else ready.TrySetException(new Exception("Synthetic sign-in popup did not load successfully."));
+                    };
+                }
             };
             window.Loaded += async (_, _) =>
             {
@@ -231,23 +240,22 @@ static class PopPaneTests
                         var statusBeforeReturn = pane.Session.Status;
                         var readsBeforeReturn = reads.Count;
                         window.WindowState = state;
-                        Console.WriteLine($"PoP fixture {state} opener before popup: " +
-                            await core.ExecuteScriptAsync("JSON.stringify({closed:window.closed})"));
                         popupReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
                         await core.ExecuteScriptAsync("window.open('https://login.microsoftonline.com/offline-popup');");
                         var child = await popupReady.Task.WaitAsync(TimeSpan.FromSeconds(15));
-                        Console.WriteLine($"PoP fixture {state} popup ready: " +
-                            await child.ExecuteScriptAsync("JSON.stringify({opener:!!window.opener,closed:window.closed,path:location.pathname})"));
                         var popupView = pane.Popup;
-                        Check(pane.Popup is not null && child.Environment.UserDataFolder == core.Environment.UserDataFolder &&
+                        Check(popupView is not null && ReferenceEquals(child, popupView.CoreWebView2) &&
+                            child.Environment.UserDataFolder == core.Environment.UserDataFolder &&
                             !child.Settings.IsWebMessageEnabled && !child.Settings.AreHostObjectsAllowed, "Popup isolation/session mismatch");
+                        Check(await child.ExecuteScriptAsync("window.opener !== null && !window.opener.closed") == "true",
+                            "Loaded synthetic popup has no live opener");
                         await Navigate(child, () =>
                         {
                             child.Navigate("https://login.microsoftonline.com/offline-redirect?state=SECRET-STATE");
                             return Task.CompletedTask;
                         }, expectedPage: "https://login.microsoftonline.com/offline-callback");
-                        Console.WriteLine($"PoP fixture {state} callback ready: " +
-                            await child.ExecuteScriptAsync("JSON.stringify({opener:!!window.opener,closed:window.closed,path:location.pathname})"));
+                        Check(await child.ExecuteScriptAsync("window.opener !== null && !window.opener.closed") == "true",
+                            "Synthetic callback lost its live opener");
                         var traceStart = ReadTrace(diagnostics).Length;
                         var popupClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                         child.WindowCloseRequested += (_, _) =>
