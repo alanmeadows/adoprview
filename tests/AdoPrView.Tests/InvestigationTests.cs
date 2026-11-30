@@ -24,6 +24,48 @@ static class InvestigationTests
 
     public static async Task Run(Func<string, Func<Task>, Task> test)
     {
+        await test("Investigation native deleted source capture completes Ask and focused review without after-side findings", async () =>
+        {
+            foreach (var kind in new[] { "question", "lens" })
+            {
+                using var f = new ExplainTests.Fixture {
+                    MissingAfterPath = "/RetryPolicy.cs",
+                    ChangeEntries = JsonNode.Parse("""
+                        [{"changeType":"delete","item":{"originalObjectId":"0000000000000000000000000000000000000000","path":null},"originalPath":"/RetryPolicy.cs"}]
+                        """)!.AsArray(),
+                };
+                await using var service = new InvestigationService(async (key, ct) =>
+                    {
+                        var source = await f.Service.GetInvestigationSourceAsync(key, ct);
+                        Check(source is AdoInvestigationSource, "Production capture did not use native ADO source");
+                        return source;
+                    },
+                    (_, _, _, _, _, _, _, _) => throw new Exception("Deleted-source review attempted posting"),
+                    new Model(async (source, _, _, _, ct) =>
+                    {
+                        Check(source.Context.Changes.Single().Path == "/RetryPolicy.cs",
+                            "Production capture lost the deleted inventory entry");
+                        var start = f.Urls.Count;
+                        Check((await source.Context.ReadChangeAsync(0, ct)).Contains("-public static class RetryPolicy"),
+                            "Investigation did not inspect the deleted diff");
+                        Check(f.Urls.Skip(start).Where(u => u.Contains("/items?")).All(u => u.Contains(ExplainTests.Fixture.Base)),
+                            "Deleted diff fetched after-side content");
+                        Check((await source.ReadFileAsync("/RetryPolicy.cs", "before", 1, ct)).Contains("FromSeconds(2)"),
+                            "Investigation lost pinned deleted source");
+                        Check((await source.ReadFileAsync("/RetryPolicy.cs", "after", 1, ct)).Contains("file not found at pinned commit"),
+                            "Investigation invented after-side deleted content");
+                        await Throws<InvalidDataException>(() => Task.Run(() => source.ValidateFinding(
+                            new("0", "Synthetic trigger", "Synthetic consequence", "/RetryPolicy.cs", 1, "public static class RetryPolicy")), ct));
+                        InvestigationModel.RequireInspection(source);
+                        await source.VerifyAsync(ct);
+                        return new("The synthetic retry policy was deleted.", []);
+                    }));
+                service.Ask(f.Pr.Key, "", kind, "Inspect the synthetic deletion.");
+                var done = await Finish(service);
+                Check(done.Status == "completed" && done.Evidence.Any(e => e.StartsWith("Source before:")) &&
+                    !done.Evidence.Any(e => e.StartsWith("Source after:")), "Deleted-source investigation failed: " + done.Message);
+            }
+        });
         await test("Investigation native default reads full pinned source and directory beyond diffs without WSL configuration", async () =>
         {
             using var f = new ExplainTests.Fixture();
