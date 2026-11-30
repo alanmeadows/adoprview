@@ -231,9 +231,13 @@ static class PopPaneTests
                         var statusBeforeReturn = pane.Session.Status;
                         var readsBeforeReturn = reads.Count;
                         window.WindowState = state;
+                        Console.WriteLine($"PoP fixture {state} opener before popup: " +
+                            await core.ExecuteScriptAsync("JSON.stringify({closed:window.closed})"));
                         popupReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
                         await core.ExecuteScriptAsync("window.open('https://login.microsoftonline.com/offline-popup');");
                         var child = await popupReady.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                        Console.WriteLine($"PoP fixture {state} popup ready: " +
+                            await child.ExecuteScriptAsync("JSON.stringify({opener:!!window.opener,closed:window.closed,path:location.pathname})"));
                         var popupView = pane.Popup;
                         Check(pane.Popup is not null && child.Environment.UserDataFolder == core.Environment.UserDataFolder &&
                             !child.Settings.IsWebMessageEnabled && !child.Settings.AreHostObjectsAllowed, "Popup isolation/session mismatch");
@@ -242,6 +246,8 @@ static class PopPaneTests
                             child.Navigate("https://login.microsoftonline.com/offline-redirect?state=SECRET-STATE");
                             return Task.CompletedTask;
                         }, expectedPage: "https://login.microsoftonline.com/offline-callback");
+                        Console.WriteLine($"PoP fixture {state} callback ready: " +
+                            await child.ExecuteScriptAsync("JSON.stringify({opener:!!window.opener,closed:window.closed,path:location.pathname})"));
                         var traceStart = ReadTrace(diagnostics).Length;
                         var popupClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                         child.WindowCloseRequested += (_, _) =>
