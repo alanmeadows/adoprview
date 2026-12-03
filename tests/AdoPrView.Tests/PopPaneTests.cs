@@ -205,7 +205,16 @@ static class PopPaneTests
                     e.Response = core.Environment.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(html)), error ? 503 : 200, error ? "Unavailable" : "OK", "Content-Type: text/html; charset=utf-8");
                 };
                 core.NewWindowRequested += (_, e) => Check(e.Handled, "Popup escaped into an external window");
-                if (surfaces.Count > 1) core.NavigationCompleted += (_, _) => popupReady.TrySetResult(core);
+                if (surfaces.Count > 1)
+                {
+                    var ready = popupReady;
+                    core.NavigationCompleted += (_, e) =>
+                    {
+                        if (core.Source != "https://login.microsoftonline.com/offline-popup") return;
+                        if (e.IsSuccess && e.HttpStatusCode == 200) ready.TrySetResult(core);
+                        else ready.TrySetException(new Exception("Synthetic sign-in popup did not load successfully."));
+                    };
+                }
             };
             window.Loaded += async (_, _) =>
             {
@@ -215,6 +224,7 @@ static class PopPaneTests
                     var target = PopTarget.FromPr(Pr());
                     await pane.EnsureInitializedAsync();
                     var core = pane.Browser.CoreWebView2;
+                    Console.WriteLine("PoP fixture WebView2 runtime: " + core.Environment.BrowserVersionString);
                     await Navigate(core, () => pane.OpenAsync(target));
                     Check(!core.Settings.IsWebMessageEnabled && !core.Settings.AreHostObjectsAllowed && !core.Settings.AreDevToolsEnabled, "Remote page inherited privileged capabilities");
                     var message = new TaskCompletionSource();
@@ -234,13 +244,18 @@ static class PopPaneTests
                         await core.ExecuteScriptAsync("window.open('https://login.microsoftonline.com/offline-popup');");
                         var child = await popupReady.Task.WaitAsync(TimeSpan.FromSeconds(15));
                         var popupView = pane.Popup;
-                        Check(pane.Popup is not null && child.Environment.UserDataFolder == core.Environment.UserDataFolder &&
+                        Check(popupView is not null && ReferenceEquals(child, popupView.CoreWebView2) &&
+                            child.Environment.UserDataFolder == core.Environment.UserDataFolder &&
                             !child.Settings.IsWebMessageEnabled && !child.Settings.AreHostObjectsAllowed, "Popup isolation/session mismatch");
+                        Check(await child.ExecuteScriptAsync("window.opener !== null && !window.opener.closed") == "true",
+                            "Loaded synthetic popup has no live opener");
                         await Navigate(child, () =>
                         {
                             child.Navigate("https://login.microsoftonline.com/offline-redirect?state=SECRET-STATE");
                             return Task.CompletedTask;
                         }, expectedPage: "https://login.microsoftonline.com/offline-callback");
+                        Check(await child.ExecuteScriptAsync("window.opener !== null && !window.opener.closed") == "true",
+                            "Synthetic callback lost its live opener");
                         var traceStart = ReadTrace(diagnostics).Length;
                         var popupClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                         child.WindowCloseRequested += (_, _) =>
@@ -248,10 +263,19 @@ static class PopPaneTests
                             Check(!popupView!.IsDisposed, "Popup disposed inside the WebView callback");
                             popupClosed.TrySetResult();
                         };
-                        await Navigate(core, async () =>
+                        try
                         {
-                            await child.ExecuteScriptAsync("setTimeout(() => { window.opener.location.replace('https://dev.azure.com/offline-return?code=SECRET-CODE'); window.close(); window.close(); }, 20);");
-                        }, expectedPage: "https://dev.azure.com/offline-return");
+                            await Navigate(core, async () =>
+                            {
+                                await child.ExecuteScriptAsync("setTimeout(() => { try { window.opener.location.replace('https://dev.azure.com/offline-return?code=SECRET-CODE'); window.close(); window.close(); } catch (e) { window.fixtureReturnError = e.name; } }, 20);");
+                            }, expectedPage: "https://dev.azure.com/offline-return");
+                        }
+                        catch (TimeoutException ex)
+                        {
+                            var stateJson = popupView!.IsDisposed ? "\"popup-disposed\"" :
+                                await child.ExecuteScriptAsync("JSON.stringify({opener:!!window.opener,error:window.fixtureReturnError || null})");
+                            throw new InvalidOperationException($"Synthetic opener return timed out in {state}: {stateJson}", ex);
+                        }
                         await popupClosed.Task.WaitAsync(TimeSpan.FromSeconds(15));
                         await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
                         Check(popupView!.IsDisposed && closeRequests == 0 && window.IsVisible &&
