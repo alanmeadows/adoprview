@@ -377,7 +377,8 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         S.rowOrder=[];S.orderRevision=null;S.laneRetained.clear();S.runs.clear();S.runHistoryOpen.clear();S.busy.clear();closeRowMenu();
         window.holdLog=false;S.settings.hidden=['sample-deploy-id:1001'];S.settings.ignoreDrafts=false;S.hideUndo=[];
         window.confirmations=[];window.confirmResult=true;window.autoFailure=false;S.autoCompleteErrors.clear();
-        window.explainSequence=0;S.explanations.clear();S.explanationPrs?.clear();explanationArtifacts.clear();investigationDrafts.clear();window.videoSequence=0;S.videos.clear();
+        window.explainSequence=0;S.explanations.clear();S.explanationPrs?.clear();explanationArtifacts.clear();investigationDrafts.clear();
+        window.videoSequence=0;S.videos.clear();S.dismissedVideoShelf.clear();
         S.settings.videoSpeech={voice:'offline-configured-voice'};
         window.speechMissingAz=false;window.speechDenied=false;window.speechListDenied=false;window.holdSpeechSelection=false;
         window.holdApproval=false;window.approvalFailure=false;S.reviewVotes.clear();
@@ -1297,12 +1298,57 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       await click(await elementPoint('[data-lane="blocked"]')); await frame();
       assert.equal(await evaluate(`!!document.querySelector('#rows [data-key="${key}"]')`),false);
       const cancel=`#videoShelf [data-video-key="${key}"] [data-act="cancelVideo"]`;
+      const dismiss=`#videoShelf [data-video-key="${key}"] [data-act="dismissVideo"]`;
       assert.equal(await evaluate(`!!document.querySelector('${cancel}:not([hidden])')`),true);
+      assert.equal(await evaluate(`!!document.querySelector('${dismiss}:not([hidden])')`),false);
       await click(await elementPoint(cancel)); await frame();
       const cancelled=(await calls()).filter(c=>c.method==='cancelVideo');
       assert.equal(cancelled.length,1);
       assert.equal(cancelled[0].key,key);
       assert.equal(cancelled[0].requestId,'1'.padStart(32,'0'));
+      assert.equal(await evaluate(`!!document.querySelector('${dismiss}:not([hidden])')`),true);
+    });
+
+    await t.test('dismissing a retained video pauses only that player and keeps its MP4 available inline', async () => {
+      const key='sample-service-id:101', other='sample-api-id:104', path='offline.mp4';
+      const shelf=`#videoShelf [data-video-key="${key}"]`;
+      const inline=`#rows [data-video-key="${key}"]`;
+      await reset(true);
+      await evaluate(`{
+        for (const [key,id] of [['${key}','a'],['${other}','b']]) {
+          const requestId=id.repeat(32);
+          updateVideo({key,requestId,sequence:++window.videoSequence,status:'completed',message:'Offline playback fixture',
+            evidence:[],coverage:[],model:'claude-opus-5.5',durationSeconds:1,path:'${path}',
+            mediaUrl:'https://pr-video.local/'+requestId+'.mp4'});
+        }
+        window.dismissedPlayer=document.querySelector('${shelf} video');
+        window.otherPlayer=document.querySelector('#videoShelf [data-video-key="${other}"] video');
+        window.pausedVideoCount=0;
+        const pause=window.dismissedPlayer.pause.bind(window.dismissedPlayer);
+        window.dismissedPlayer.pause=()=>{window.pausedVideoCount++;pause();};
+      }`);
+      const dismiss=`${shelf} [data-act="dismissVideo"]:not([hidden])`;
+      assert.equal(await evaluate(`!!document.querySelector('${dismiss}')`),true,'Retained player has a visible Dismiss action');
+      await click(await elementPoint(dismiss)); await frame();
+      assert.equal(await evaluate('window.pausedVideoCount'),1);
+      assert.equal(await evaluate(`!!document.querySelector('${shelf}')`),false);
+      assert.equal(await evaluate(`window.otherPlayer===document.querySelector('#videoShelf [data-video-key="${other}"] video')`),true);
+      assert.deepEqual(await calls(),[],'Dismissal is local and does not delete the MP4');
+
+      await evaluate(`updateVideo({...S.videos.get('${key}'),sequence:++window.videoSequence,message:'Repeated completion'});renderRows();`);
+      assert.equal(await evaluate(`!!document.querySelector('${shelf}')`),false,'Same result stays dismissed after refresh');
+      await click(await point(key,'.row .c-pr')); await frame();
+      assert.equal(await evaluate(`document.querySelector('${inline} video').getAttribute('src')`),`https://pr-video.local/${'a'.repeat(32)}.mp4`);
+      await click(await point(key,'.detail [data-act="copyVideoPath"]')); await frame();
+      assert.deepEqual(await calls(),[{method:'copy',text:path}]);
+      await click(await point(key,'.row .c-pr')); await frame();
+      assert.equal(await evaluate(`!!document.querySelector('${shelf}')`),false,'Reopening inline does not undo shelf dismissal');
+
+      await click(await point(key,'.row .c-pr')); await frame();
+      await click(await point(key,'.detail [data-act="tiktokPr"]')); await frame();
+      await click(await point(key,'.row .c-pr')); await frame();
+      assert.equal(await evaluate(`!!document.querySelector('${shelf} [data-act="cancelVideo"]:not([hidden])')`),true,
+        'A new request is visible and cancellable');
     });
 
     await t.test('video has one owner across expanded, retained assistance and standalone shelves without losing playback', async () => {

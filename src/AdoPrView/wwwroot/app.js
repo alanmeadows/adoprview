@@ -85,6 +85,7 @@ const S = {
   explanationPrs: new Map(),
   investigations: new Map(),
   videos: new Map(),
+  dismissedVideoShelf: new Map(),
   speechSetup: null,
   speechEpoch: 0,
   rowMenu: null,
@@ -722,12 +723,13 @@ function videoContent(r) {
     <p class="small video-path">${esc(r.path)}</p><button class="mini" data-act="copyVideoPath">${svg('copy')} Copy MP4 path</button>`;
 }
 
-function renderVideo(key) {
+function renderVideo(key, onShelf = false) {
   const r = S.videos.get(key), active = videoActive(r);
   return `<div class="card pr-video" data-video-key="${esc(key)}">
     <h3><span class="grow">Short PR video explainer, with cats</span>
       <button class="mini" data-act="tiktokPr" ${active || isBusy(key, 'tiktokPr') || !canVideo(key) ? 'disabled' : ''}>${svg('play')} ${videoLabel(r)}</button>
-      <button class="mini" data-act="cancelVideo" data-request-id="${esc(r?.requestId || '')}" ${active ? '' : 'hidden'} ${r?.status === 'cancelling' ? 'disabled' : ''}>${svg('x')} Cancel</button></h3>
+      <button class="mini" data-act="cancelVideo" data-request-id="${esc(r?.requestId || '')}" ${active ? '' : 'hidden'} ${r?.status === 'cancelling' ? 'disabled' : ''}>${svg('x')} Cancel</button>
+      ${onShelf ? `<button class="mini" data-act="dismissVideo" ${active ? 'hidden' : ''}>${svg('x')} Dismiss</button>` : ''}</h3>
     <div class="body">
       <p class="video-status small${r?.status === 'failed' ? ' error' : ''}" role="status" aria-live="polite" ${r ? '' : 'hidden'}>${esc(r?.message || '')}</p>
       <div class="video-content" aria-busy="${active}">${videoContent(r)}</div>
@@ -773,6 +775,8 @@ function updateVideo(r) {
     cancel.hidden = !active;
     cancel.disabled = r.status === 'cancelling';
     cancel.dataset.requestId = r.requestId;
+    const dismiss = $('[data-act="dismissVideo"]', card);
+    if (dismiss) dismiss.hidden = active;
   }
   renderVideoShelf();
 }
@@ -789,14 +793,14 @@ function renderVideoShelf() {
     if (player && placeholder?.dataset.videoMedia === player.dataset.videoMedia) placeholder.replaceWith(player);
   }
   const shown = new Set(inline.keys());
-  const outside = [...S.videos.values()].filter(r => !shown.has(r.key));
+  const outside = [...S.videos.values()].filter(r => !shown.has(r.key) && S.dismissedVideoShelf.get(r.key) !== r.requestId);
   const missing = new Set(outside.map(r => r.key));
   for (const entry of shelf.querySelectorAll('.video-only')) {
     if (missing.has(entry.dataset.key)) missing.delete(entry.dataset.key);
     else entry.remove();
   }
   shelf.insertAdjacentHTML('beforeend', outside.filter(r => missing.has(r.key)).map(r => `<div class="pr video-only" data-key="${esc(r.key)}"><div class="detail"><div class="full">
-    <p class="small">Video for ${esc(r.revision?.repo || 'PR')} !${esc(r.revision?.id || '')} outside the current view</p>${renderVideo(r.key)}</div></div></div>`).join(''));
+    <p class="small">Video for ${esc(r.revision?.repo || 'PR')} !${esc(r.revision?.id || '')} outside the current view</p>${renderVideo(r.key, true)}</div></div></div>`).join(''));
   for (const card of shelf.querySelectorAll('.pr-video')) {
     const key = card.dataset.videoKey;
     $('[data-act="tiktokPr"]', card).disabled = videoActive(S.videos.get(key)) || isBusy(key, 'tiktokPr') || !canVideo(key);
@@ -1693,7 +1697,7 @@ async function changeAutoComplete(p, enable) {
 
 async function onAction(act, el, key) {
   const p = key ? (['open', 'hide'].includes(act) ? findShown(key) : findPr(key)) : null;
-  if (p && ignoredDraft(p) && !['toggle', 'open', 'hide', 'cancelRun', 'cancelExplanation', 'cancelVideo', 'copyVideoPath'].includes(act))
+  if (p && ignoredDraft(p) && !['toggle', 'open', 'hide', 'cancelRun', 'cancelExplanation', 'cancelVideo', 'dismissVideo', 'copyVideoPath'].includes(act))
     throw new Error('Draft PRs are ignored. Publish in Azure DevOps or turn off Ignore draft PRs in Settings first.');
   switch (act) {
     case 'toggle':
@@ -1866,6 +1870,14 @@ async function onAction(act, el, key) {
       catch (e) { toast(e.message || String(e), 'error'); }
       finally { S.busy.delete(`${key}:${act}`); }
       break;
+    case 'dismissVideo': {
+      const r = S.videos.get(key), entry = el.closest('#videoShelf .video-only');
+      if (!entry || !r || videoActive(r)) return;
+      $('video', entry)?.pause();
+      S.dismissedVideoShelf.set(key, r.requestId);
+      renderVideoShelf();
+      break;
+    }
     case 'copyVideoPath':
       if (S.videos.get(key)?.status === 'completed') {
         await rpc('copy', { text: S.videos.get(key).path });
