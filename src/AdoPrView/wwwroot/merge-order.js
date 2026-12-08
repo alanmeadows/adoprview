@@ -18,6 +18,7 @@ function mergeOrderGroups(snapshot = S.pendingSnapshot || S.snap) {
 }
 
 function mergeOrderFilter() { return JSON.stringify([S.lane, S.scope, S.q, S.repo]); }
+function mergeOrderImageId() { return $('#mergeOrderImage').value.trim(); }
 function mergeOrderSignature(group) {
   return JSON.stringify((group?.prs || []).map(p => [p.key, p.sourceBranch, p.targetRef,
     p.mergeOrderSourceCommit, p.currentTargetCommit, p.mergeOrderIteration, p.mergeStrategy])
@@ -100,7 +101,7 @@ function renderMergeOrder() {
   const selected = groups.get(groupSelect.value);
   for (const field of [groupSelect, opt, image, $('#mergeOrderStrategy')]) field.disabled = busy || MO.settling;
   $('#mergeOrderStart').disabled = busy || MO.settling || !selected || selected.prs.length > MERGE_ORDER_LIMIT ||
-    !opt.checked || !/^sha256:[0-9a-f]{64}$/.test(image.value.trim());
+    !opt.checked || !/^sha256:[0-9a-f]{64}$/.test(mergeOrderImageId());
   $('#mergeOrderStart').hidden = busy;
   $('#mergeOrderStop').hidden = !busy;
   $('#mergeOrderClear').disabled = busy || !MO.run;
@@ -145,7 +146,8 @@ async function startMergeOrder() {
   const group = mergeOrderGroups(snapshot).get(key);
   if ($('#mergeOrderStart').disabled || !group) return;
   clearMergeOrder();
-  const run = { id: crypto.randomUUID(), group: key, filter: mergeOrderFilter(), signature: mergeOrderSignature(group), running: true };
+  const run = { id: crypto.randomUUID(), group: key, filter: mergeOrderFilter(), signature: mergeOrderSignature(group),
+    image: mergeOrderImageId(), running: true };
   MO.run = run;
   MO.message = 'Starting isolated analysis…';
   const allowValidation = $('#mergeOrderOptIn').checked;
@@ -156,7 +158,7 @@ async function startMergeOrder() {
   try {
     const result = await rpc('analyzeMergeOrder', {
       runId: run.id, lane: S.lane, scope: S.scope, query: S.q, repo: S.repo, keys: group.prs.map(p => p.key),
-      strategy: $('#mergeOrderStrategy').value, image: $('#mergeOrderImage').value.trim(), allowValidation,
+      strategy: $('#mergeOrderStrategy').value, image: run.image, allowValidation,
     });
     mergeOrderObserve(S.pendingSnapshot || S.snap);
     if (MO.run !== run || result.runId !== run.id) return;
@@ -187,8 +189,14 @@ function wireMergeOrder() {
     renderMergeOrder();
     if (MO.open) $('#mergeOrderGroup').focus();
   });
-  for (const id of ['mergeOrderImage', 'mergeOrderOptIn'])
-    $(`#${id}`).addEventListener('input', renderMergeOrder);
+  $('#mergeOrderOptIn').addEventListener('input', renderMergeOrder);
+  $('#mergeOrderImage').addEventListener('input', () => {
+    if (MO.run && mergeOrderImageId() !== MO.run.image) {
+      clearMergeOrder('The validator image changed. Run analysis again to verify the order.');
+      renderRows(true);
+      renderStatus();
+    } else renderMergeOrder();
+  });
   for (const id of ['mergeOrderGroup', 'mergeOrderStrategy'])
     $(`#${id}`).addEventListener('change', () => { clearMergeOrder(); renderRows(true); });
   $('#mergeOrderStart').addEventListener('click', () => void startMergeOrder());

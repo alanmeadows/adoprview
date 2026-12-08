@@ -463,6 +463,26 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
 
         await start();
+        await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        const changeImage = value => evaluate(`{
+          const image=document.querySelector('#mergeOrderImage');image.value=${JSON.stringify(value)};
+          image.dispatchEvent(new Event('input',{bubbles:true}));
+        }`);
+        await changeImage(` sha256:${'a'.repeat(64)} `);
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
+        const imageHold = await elementPoint(action);
+        await move(imageHold.x, imageHold.y);
+        await evaluate(`window.beforeMergeControl=document.querySelector('${action}');`);
+        await changeImage('sha256:' + 'b'.repeat(64));
+        assert.equal(await evaluate(`document.querySelector('${action}')===window.beforeMergeControl`), true);
+        assert.deepEqual(await rows(), [2, 1, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /validator image changed/);
+        assert.doesNotMatch(await evaluate(`document.querySelector('#statusline').textContent`), /Verified merge order first/);
+        await move(10, 10); await frame();
+        assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+
+        await start();
         await evaluate(`{const search=document.querySelector('#search');search.value='fixture';search.dispatchEvent(new Event('input',{bubbles:true}));}`);
         assert.equal(await evaluate('window.mergeCancelled===window.mergeRequest.runId'), true);
         await evaluate(`window.mergeReply(['fixture:2']);`);

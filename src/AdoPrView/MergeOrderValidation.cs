@@ -27,7 +27,7 @@ internal sealed class MergeOrderDocker(MergeOrderGit git, string work, string im
             if (cd "/work/src/$dir" && go vet ./...) > /work/vet.log 2>&1; then
                 continue
             fi
-            if grep -Eiq 'module lookup disabled|GOPROXY=off|requires go >=|requires go[0-9]|go: download go|go.sum entry|no such tool|C compiler .* not found|executable file not found|no space left on device|signal: killed' /work/vet.log; then
+            if grep -Eiq 'module lookup disabled|GOPROXY=off|requires go >=|requires go[0-9]|go: download go|go.sum entry|no such tool|C compiler .* not found|executable file not found|no space left on device|signal: killed|resource temporarily unavailable|failed to create new OS thread' /work/vet.log; then
                 result=21
             elif [ "$result" -eq 0 ]; then
                 result=10
@@ -130,17 +130,28 @@ internal sealed class MergeOrderDocker(MergeOrderGit git, string work, string im
             {
                 0 => new("passed", $"Go vet passed in all {modules.Length} tracked Go module(s)."),
                 10 => new("checkFailed", "Go vet failed in at least one tracked Go module at the cumulative prefix tried."),
-                21 => Unavailable("Go vet could not run with the preloaded toolchain or offline dependencies."),
+                21 => Unavailable("Go vet could not run with the preloaded toolchain, offline dependencies, or container resource limits."),
                 _ => Unavailable("The container could not unpack or validate the tracked tree."),
             };
         }
         finally
         {
-            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            var removed = await MergeOrderProcess.RunAsync(Command("rm", "-f", "-v", name), cleanup.Token);
-            if (removed.ExitCode != 0 && (created || !removed.Error.Contains("No such container", StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidOperationException($"Could not confirm cleanup of local validator container {name}. Remove it before retrying.");
+            await RemoveContainerAsync(name, created, token => MergeOrderProcess.RunAsync(Command("rm", "-f", "-v", name), token));
         }
+    }
+
+    internal static async Task RemoveContainerAsync(string name, bool created, Func<CancellationToken, Task<MergeOrderCommand>> remove)
+    {
+        using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var failure = $"Could not confirm cleanup of local validator container {name}. Remove it before retrying.";
+        MergeOrderCommand removed;
+        try { removed = await remove(cleanup.Token); }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or Win32Exception)
+        {
+            throw new InvalidOperationException(failure, ex);
+        }
+        if (removed.ExitCode != 0 && (created || !removed.Error.Contains("No such container", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException(failure);
     }
 
     static MergeOrderCheck Unavailable(string detail) => new("unavailable", detail);

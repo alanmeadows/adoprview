@@ -97,6 +97,38 @@ internal static class MergeOrderTests
                 }), (_, _, _) => Task.FromResult("""{"order":["p2","p1"]}"""), (_, _) => { }, _ => { }, timeout.Token);
             Check(result.Order.SequenceEqual(["a"]) && rows["b"].Status == "notChecked", "Cancelled trial advanced beyond the verified prefix");
         });
+        await test("merge order stops after unconfirmed validator cleanup even with an earlier passing prefix", async () =>
+        {
+            const string name = "adoprview-merge-order-fixture";
+            using var deadline = new CancellationTokenSource();
+            deadline.Cancel();
+            var calls = new List<string>();
+            var git = new TrialGit((tip, head) =>
+            {
+                calls.Add(head);
+                return new(tip + head, "merged");
+            });
+            var validator = new TrialValidator(commit =>
+            {
+                if (commit == "rootA") return new("passed", "fixture pass");
+                MergeOrderDocker.RemoveContainerAsync(name, created: true,
+                    _ => Task.FromCanceled<MergeOrderCommand>(deadline.Token)).GetAwaiter().GetResult();
+                throw new InvalidOperationException("Cleanup unexpectedly returned.");
+            });
+            MergeOrderCandidate[] candidates = [new("p1", "a", "A", "root", "squash", true),
+                new("p2", "b", "B", "root", "squash", true), new("p3", "c", "C", "root", "squash", true)];
+            try
+            {
+                await MergeOrderService.PlanAndTrialAsync("root", candidates, new(), git, validator,
+                    (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3"]}"""), (_, _) => { }, _ => { }, CancellationToken.None);
+                throw new InvalidOperationException("Analysis returned an order after cleanup timed out.");
+            }
+            catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
+            {
+                Check(ex.Message.Contains(name) && calls.SequenceEqual(["A", "B"]),
+                    "Cleanup failure did not identify the container or stop further trials.");
+            }
+        });
         await test("merge order simulates cumulative Git parents and conflicts without changing the fixture checkout", RealGitAsync);
     }
 
