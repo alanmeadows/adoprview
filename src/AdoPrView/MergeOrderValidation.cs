@@ -27,7 +27,11 @@ internal sealed class MergeOrderDocker(MergeOrderGit git, string work, string im
             if (cd "/work/src/$dir" && go vet ./...) > /work/vet.log 2>&1; then
                 continue
             fi
-            if grep -Eiq 'module lookup disabled|GOPROXY=off|requires go >=|requires go[0-9]|go: download go|go.sum entry|no such tool|C compiler .* not found|executable file not found|no space left on device|signal: killed|resource temporarily unavailable|failed to create new OS thread' /work/vet.log; then
+            if grep -Eiq \
+                -e 'module lookup disabled|GOPROXY=off|requires go >=|requires go[0-9]|go: download go|go.sum entry|no such tool|C compiler .* not found|executable file not found|no space left on device|signal: killed|resource temporarily unavailable|failed to create new OS thread' \
+                -e '^go: (could not create module cache|writing go\.mod cache): .*: (read-only file system|permission denied)$' \
+                -e "(^|: )(mkdir|open|stat|lstat|read|readdir|unlink|remove|rename|access) \"?$GOMODCACHE(/[^[:cntrl:]]*)?\"?: (read-only file system|permission denied)$" \
+                /work/vet.log; then
                 result=21
             elif [ "$result" -eq 0 ]; then
                 result=10
