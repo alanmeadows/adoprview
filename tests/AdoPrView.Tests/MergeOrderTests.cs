@@ -1,5 +1,6 @@
 using System.Formats.Tar;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using AdoPrView;
 
@@ -233,6 +234,23 @@ internal static class MergeOrderTests
                 "An ancestry-only merge changed the target tree");
             var alreadyMerged = await git.MergeAsync(validated[0], first, "noFastForward", ct);
             Check(alreadyMerged is { Commit: null, Status: "alreadyIncluded" }, "An already-merged source should remain a no-op");
+
+            async Task<string> Isolated(params string[] args)
+            {
+                var command = await git.RunAsync(args, ct);
+                Check(command.ExitCode == 0, string.Join(" ", args) + ": " + command.Error);
+                return command.Text;
+            }
+            var blob = await Isolated("rev-parse", $"{baseline}:shared.txt");
+            await Isolated("read-tree", baseline);
+            await Isolated("update-index", "--add", "--cacheinfo", $"120000,{blob},fixture-link");
+            var unsupported = await Isolated("commit-tree", await Isolated("write-tree"), "-p", baseline, "-m", "Unsupported tracked link");
+            var validator = new MergeOrderDocker(git, isolated, "sha256:" + new string('a', 64));
+            // Skip the Docker preflight: this tree must be rejected before a container is created.
+            typeof(MergeOrderDocker).GetField("_ready", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(validator, true);
+            var check = await validator.CheckAsync(unsupported, ct);
+            Check(check.Status == "unavailable" && check.Detail.Contains("symlinks", StringComparison.Ordinal),
+                "Unsupported tree did not report why validation was unavailable");
 
             using var tar = new MemoryStream();
             var modules = await git.ExportTreeAsync(next.Commit!, tar, ct);

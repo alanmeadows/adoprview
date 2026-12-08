@@ -101,7 +101,7 @@ internal sealed class MergeOrderDocker(MergeOrderGit git, string work, string im
         {
             return new("notChecked", "The validation step exceeded its time limit.");
         }
-        catch (Exception ex) when (ex is IOException or Win32Exception or DecoderFallbackException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or Win32Exception or DecoderFallbackException)
         {
             ct.ThrowIfCancellationRequested();
             return Unavailable(ex is InvalidDataException ? ex.Message : "The local validator could not read the tree or start Docker Desktop.");

@@ -227,7 +227,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         }
     }
 
-    static bool IsPinFailure(Exception ex) => ex is AdoException or IOException or InvalidOperationException or
+    static bool IsPinFailure(Exception ex) => ex is AdoException or IOException or InvalidDataException or InvalidOperationException or
         HttpRequestException or JsonException or ArgumentException;
 
     static bool Matches(MergeOrderMember member, PinnedPr pin) =>
