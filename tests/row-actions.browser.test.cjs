@@ -459,8 +459,36 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
           ['fixture:3', ''], ['fixture:4', ''], ['fixture:5', '']]);
         assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Showing verified merge order.*2 of 2 verified.*Deterministic fallback/);
         assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Verified merge order first/);
-        await clickControl('#mergeOrderClear');
+        await evaluate(`document.querySelector('#mergeOrderClear').focus()`);
+        await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+        await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+        assert.equal(await evaluate(`document.activeElement.id`), 'mergeOrderToggle');
+        assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Row order stays fixed/);
         assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+
+        for (const id of ['mergeOrderStrategy', 'mergeOrderGroup']) {
+          await start();
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+          await frame();
+          assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Verified merge order first/);
+          const deferred = id === 'mergeOrderGroup';
+          if (deferred) {
+            const held = await elementPoint(action);
+            await move(held.x, held.y);
+          }
+          await evaluate(`{
+            const select=document.getElementById('${id}');
+            select.focus();select.selectedIndex=1;select.dispatchEvent(new Event('change',{bubbles:true}));
+          }`);
+          assert.equal(await evaluate(`document.activeElement.id`), id);
+          assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Row order stays fixed/);
+          assert.deepEqual(await rows(), (deferred ? [2, 1, 3, 4, 5] : [1, 2, 3, 4, 5]).map(i => [`fixture:${i}`, '']));
+          if (deferred) {
+            await move(10, 10); await frame();
+            assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+            await evaluate(`document.querySelector('#mergeOrderGroup').selectedIndex=0`);
+          }
+        }
 
         await start();
         await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
@@ -4363,8 +4391,8 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await screenshot(theme + '-details');
         await evaluate(`openDrawer();`);
         await frame();
-        for (const selector of ['.drawer h2','.help','.field label','.field input','.field select','.btn','.btn.primary']) {
-          const ratio=await evaluate(`window.themeContrast(document.querySelector(${JSON.stringify(selector)}))`);
+        for (const selector of ['h2','.help','.field label','.field input','.field select','.btn','.btn.primary']) {
+          const ratio=await evaluate(`window.themeContrast(document.querySelector(${JSON.stringify('#drawer ' + selector)}))`);
           assert.ok(ratio>=4.5,`${theme} ${selector}: contrast ${ratio.toFixed(2)}`);
         }
         for (const selector of ['#repoUrl','#refreshSeconds','#triageInstructions']) {
@@ -4374,9 +4402,9 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
           })()`);
           assert.deepEqual(focus,{active:true,style:'solid',width:'2px'},`${theme}: form focus remains visible on ${selector}`);
         }
-        const primary = await evaluate(`(()=>{const b=document.querySelector('.btn.primary');const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2,background:getComputedStyle(b).backgroundColor};})()`);
+        const primary = await evaluate(`(()=>{const b=document.querySelector('#drawer [data-dact="addRepo"]');const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2,background:getComputedStyle(b).backgroundColor};})()`);
         await move(primary.x,primary.y); await frame();
-        const hovered = await evaluate(`({background:getComputedStyle(document.querySelector('.btn.primary')).backgroundColor,ratio:window.themeContrast(document.querySelector('.btn.primary'))})`);
+        const hovered = await evaluate(`(()=>{const b=document.querySelector('#drawer [data-dact="addRepo"]');return {background:getComputedStyle(b).backgroundColor,ratio:window.themeContrast(b)};})()`);
         assert.notEqual(hovered.background,primary.background,`${theme}: primary hover is visible`);
         assert.ok(hovered.ratio>=4.5,`${theme}: primary hover contrast ${hovered.ratio}`);
         await evaluate(`closeDrawer();`);

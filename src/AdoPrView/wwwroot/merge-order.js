@@ -38,6 +38,7 @@ function mergeOrderObserve(snapshot) {
 
 function clearMergeOrder(reason = '') {
   const old = MO.run;
+  const hadRanks = mergeOrderRanks.size > 0;
   MO.run = null;
   MO.result = null;
   MO.ranksApplied = false;
@@ -53,6 +54,7 @@ function clearMergeOrder(reason = '') {
     });
   }
   renderMergeOrder();
+  if (hadRanks) renderStatus();
 }
 
 function mergeOrderSorted(rows) {
@@ -194,7 +196,6 @@ function wireMergeOrder() {
     if (MO.run && mergeOrderImageId() !== MO.run.image) {
       clearMergeOrder('The validator image changed. Run analysis again to verify the order.');
       renderRows(true);
-      renderStatus();
     } else renderMergeOrder();
   });
   for (const id of ['mergeOrderGroup', 'mergeOrderStrategy'])
