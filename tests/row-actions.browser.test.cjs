@@ -452,10 +452,13 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await frame();
         assert.equal(await evaluate(`document.querySelector('${action}')===window.beforeMergeControl`), true);
         assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Verified, waiting to update the table.*2 of 2 verified/);
+        assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Merge order verified; waiting to update the table/);
         await move(10, 10); await frame();
         assert.deepEqual(await rows(), [['fixture:2', 'Merge order #1'], ['fixture:1', 'Merge order #2'],
           ['fixture:3', ''], ['fixture:4', ''], ['fixture:5', '']]);
-        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /2 of 2 verified.*Deterministic fallback/);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Showing verified merge order.*2 of 2 verified.*Deterministic fallback/);
+        assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Verified merge order first/);
         await clickControl('#mergeOrderClear');
         assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
 

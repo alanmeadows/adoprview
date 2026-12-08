@@ -1,7 +1,7 @@
 'use strict';
 
 const mergeOrderRanks = new Map();
-const MO = { open: false, run: null, settling: false, result: null, message: '' };
+const MO = { open: false, run: null, settling: false, result: null, message: '', ranksApplied: false };
 const MERGE_ORDER_LIMIT = 12;
 
 function mergeOrderGroups(snapshot = S.pendingSnapshot || S.snap) {
@@ -39,6 +39,7 @@ function clearMergeOrder(reason = '') {
   const old = MO.run;
   MO.run = null;
   MO.result = null;
+  MO.ranksApplied = false;
   mergeOrderRanks.clear();
   // Remove stale labels without replacing any actionable row controls.
   document.querySelectorAll('#rows [data-merge-rank]').forEach(el => el.remove());
@@ -63,6 +64,20 @@ function mergeOrderSorted(rows) {
 function mergeOrderBadge(key) {
   const rank = S.lane === 'needsHuman' && mergeOrderRanks.get(key);
   return rank ? `<span class="merge-order-rank" data-merge-rank>Merge order #${rank}</span>` : '';
+}
+
+function mergeOrderTableStatus() {
+  if (!mergeOrderRanks.size) return 'Row order stays fixed until Refresh (R)';
+  return MO.ranksApplied ? 'Verified merge order first; other rows stay fixed until Refresh (R)'
+    : 'Merge order verified; waiting to update the table';
+}
+
+function mergeOrderRowsRendered(shown) {
+  if (MO.ranksApplied || !mergeOrderRanks.size ||
+    shown.filter(p => mergeOrderRanks.has(p.key)).length !== mergeOrderRanks.size) return;
+  MO.ranksApplied = true;
+  renderMergeOrder();
+  renderStatus();
 }
 
 function renderMergeOrder() {
@@ -93,7 +108,8 @@ function renderMergeOrder() {
     S.repo || 'All repositories', S.q.trim() && `Search: ${S.q.trim()}`].filter(Boolean);
   $('#mergeOrderScope').textContent = `Scope: ${scope.join(' · ')}`;
   const status = $('#mergeOrderStatus');
-  const message = MO.message || (selected?.prs.length > MERGE_ORDER_LIMIT ? `Narrow the filters to at most ${MERGE_ORDER_LIMIT} eligible PRs.` :
+  const receipt = mergeOrderRanks.size ? (MO.ranksApplied ? 'Showing verified merge order. ' : 'Verified, waiting to update the table. ') : '';
+  const message = (receipt + MO.message) || (selected?.prs.length > MERGE_ORDER_LIMIT ? `Narrow the filters to at most ${MERGE_ORDER_LIMIT} eligible PRs.` :
     'Verifies the target baseline, then each cumulative merge. The tool only suggests an order.');
   if (status.textContent !== message) status.textContent = message;
   const reasons = $('#mergeOrderReasons');

@@ -395,8 +395,7 @@ function renderStatus() {
   if (s.lastRefresh) parts.push(`<span>${vis.length} active PR${vis.length === 1 ? '' : 's'} across ${repoCount} repo${repoCount === 1 ? '' : 's'}</span>`);
   if (hiddenCount) parts.push(`<span>${hiddenCount} hidden</span>`);
   if (S.settings) parts.push(`<span>auto-refresh ${Math.round(S.settings.refreshSeconds / 60 * 10) / 10}m · merge re-check ${S.settings.mergeCheckMinutes}m</span>`);
-  parts.push(mergeOrderRanks.size ? '<span>Verified merge order first; other rows stay fixed until Refresh (R)</span>'
-    : '<span>Row order stays fixed until Refresh (R)</span>');
+  parts.push(`<span>${mergeOrderTableStatus()}</span>`);
   if (s.mergeCheckStatus) parts.push(`<span>${esc(s.mergeCheckStatus)}</span>`);
   if (S.pendingSnapshot || S.rowsPending || S.runRelocations.size) parts.push('<span>Table updates paused while interacting with rows</span>');
   if (S.lane && vis.some(p => S.laneRetained.has(p.key) && p.lane !== S.lane))
@@ -509,6 +508,7 @@ function renderRowsContent(whenIdle = false) {
   const logScroll = {};
   rows.querySelectorAll('pre.log[data-log]').forEach((el) => { logScroll[el.dataset.log] = el.scrollHeight - el.scrollTop - el.clientHeight; });
   rows.innerHTML = html.join('');
+  mergeOrderRowsRendered(shown);
   scroller.scrollTop = top;
   rows.querySelectorAll('pre.log[data-log]').forEach((el) => {
     const fromBottom = logScroll[el.dataset.log];
