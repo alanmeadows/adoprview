@@ -184,6 +184,12 @@ internal static class MergeOrderTests
             await Fixture("checkout", "-b", "first", baseline);
             Write("shared.txt", "first\n"u8.ToArray());
             var first = await Commit("first");
+            await Fixture("checkout", "-b", "stacked", first);
+            Write("stacked.txt", "stacked change\n"u8.ToArray());
+            var stacked = await Commit("stacked");
+            await Fixture("checkout", "-b", "same-tree-target", baseline);
+            Write("shared.txt", "first\n"u8.ToArray());
+            var sameTreeTarget = await Commit("same tree, different parent history from the candidate");
             await Fixture("checkout", "-b", "conflict", baseline);
             Write("shared.txt", "conflict\n"u8.ToArray());
             var conflicting = await Commit("conflicting");
@@ -210,6 +216,23 @@ internal static class MergeOrderTests
             Check(next.Commit is not null, "Independent cumulative merge failed");
             var mergeParents = (await git.RunAsync(["rev-list", "-1", "--parents", next.Commit!], ct)).Text.Split(' ');
             Check(mergeParents.SequenceEqual([next.Commit, squash.Commit, independent]), "No-fast-forward did not preserve two parents");
+
+            var noOp = await git.MergeAsync(sameTreeTarget, first, "squash", ct);
+            Check(noOp is { Commit: null, Status: "alreadyIncluded" }, "Equal-tree squash should remain a no-op");
+            MergeOrderCandidate[] stack =
+                [new("p1", "first", first, baseline, "noFastForward", false), new("p2", "stacked", stacked, baseline, "noFastForward", false)];
+            var validated = new List<string>();
+            var plan = await MergeOrderService.PlanAndTrialAsync(sameTreeTarget, stack, [], git,
+                new TrialValidator(commit => { validated.Add(commit); return new("passed", "fixture pass"); }),
+                (_, _, _) => Task.FromResult("""{"order":["p2","p1"]}"""), (_, _) => { }, _ => { }, ct);
+            Check(plan.Order.SequenceEqual(["first", "stacked"]) && validated.Count == 2,
+                "Equal-tree no-fast-forward must earn validation before its stacked dependent can advance");
+            var equalTreeParents = (await git.RunAsync(["rev-list", "-1", "--parents", validated[0]], ct)).Text.Split(' ');
+            Check(equalTreeParents.SequenceEqual([validated[0], sameTreeTarget, first]), "Equal-tree merge did not record both histories");
+            Check((await git.RunAsync(["diff", "--quiet", sameTreeTarget, validated[0]], ct)).ExitCode == 0,
+                "An ancestry-only merge changed the target tree");
+            var alreadyMerged = await git.MergeAsync(validated[0], first, "noFastForward", ct);
+            Check(alreadyMerged is { Commit: null, Status: "alreadyIncluded" }, "An already-merged source should remain a no-op");
 
             using var tar = new MemoryStream();
             var modules = await git.ExportTreeAsync(next.Commit!, tar, ct);

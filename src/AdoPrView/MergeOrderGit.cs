@@ -181,13 +181,18 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
 
     public async Task<MergeOrderTrial> MergeAsync(string tip, string head, string strategy, CancellationToken ct)
     {
+        if (strategy == "noFastForward" && await IsAncestorAsync(head, tip, ct))
+            return new(null, "alreadyIncluded");
         var result = await RunAsync(["merge-tree", "--write-tree", "--no-messages", tip, head], ct);
         if (result.ExitCode == 1) return new(null, "conflict");
         if (result.ExitCode != 0 || result.Overflow || !ObjectId.IsMatch(result.Text))
             return new(null, "unverified");
-        var previousTree = await RunAsync(["rev-parse", "--verify", tip + "^{tree}"], ct);
-        if (previousTree.ExitCode != 0) return new(null, "unverified");
-        if (previousTree.Text == result.Text) return new(null, "alreadyIncluded");
+        if (strategy == "squash")
+        {
+            var previousTree = await RunAsync(["rev-parse", "--verify", tip + "^{tree}"], ct);
+            if (previousTree.ExitCode != 0) return new(null, "unverified");
+            if (previousTree.Text == result.Text) return new(null, "alreadyIncluded");
+        }
         var parents = strategy switch
         {
             "squash" => new[] { "-p", tip },
