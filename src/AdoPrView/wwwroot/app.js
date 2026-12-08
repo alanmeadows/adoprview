@@ -37,6 +37,8 @@ function onHostMessage(m) {
     try { updateExplanation(m.data); } catch (e) { toast(e.message || String(e), 'error'); }
   } else if (m.event === 'investigation') {
     try { updateInvestigation(m.data); } catch (e) { toast(e.message || String(e), 'error'); }
+  } else if (m.event === 'mergeOrderProgress') {
+    mergeOrderProgress(m.data);
   } else if (m.event === 'prVideo') {
     try { updateVideo(m.data); } catch (e) { toast(e.message || String(e), 'error'); }
   } else if (m.event === 'update') {
@@ -256,13 +258,14 @@ function ignoredDraft(p) {
   return !!(fresh.isIgnoredDraft || (S.settings?.ignoreDrafts && fresh.isDraft));
 }
 
-function baseVisible() {
+function baseVisible(snapshot = S.snap) {
   const hidden = hiddenSet();
   const q = S.q.trim().toLowerCase();
-  return S.snap.prs.filter((p) => {
+  return snapshot.prs.filter((p) => {
     // Settings can undo a hide before a refreshed snapshot clears its old flag.
     if (hidden.has(p.key.toLowerCase())) return false;
-    if (S.scope === 'drafts' ? !ignoredDraft(p) : ignoredDraft(p)) return false;
+    const draftIgnored = snapshot === S.snap ? ignoredDraft(p) : !!(p.isIgnoredDraft || (S.settings?.ignoreDrafts && p.isDraft));
+    if (S.scope === 'drafts' ? !draftIgnored : draftIgnored) return false;
     if (S.scope === 'mine' && !p.isMine) return false;
     if (S.scope === 'watched' && !p.isMine && !p.isWatched) return false;
     if (S.repo && p.repo !== S.repo) return false;
@@ -308,6 +311,7 @@ function setSnapshot(snap) {
   snap = snap || { prs: [] };
   const currentRevision = (S.pendingSnapshot || S.snap).revision;
   if (Number.isSafeInteger(currentRevision) && Number.isSafeInteger(snap.revision) && snap.revision < currentRevision) return;
+  mergeOrderObserve(snap);
   const revision = snap.orderRevision ?? 0;
   const sorted = [...snap.prs].sort((a, b) =>
     Object.keys(LANES).indexOf(a.lane) - Object.keys(LANES).indexOf(b.lane) ||
@@ -358,6 +362,8 @@ function render() { renderHeader(); renderRows(); if (S.drawer) renderDrawer(); 
 
 function renderHeader() {
   if (!S.settings?.ignoreDrafts && S.scope === 'drafts') S.scope = 'all';
+  mergeOrderObserve(S.pendingSnapshot || S.snap);
+  renderMergeOrder();
   const vis = baseVisible();
   $('#draftFilter').hidden = !S.settings?.ignoreDrafts;
   document.querySelectorAll('#scope button').forEach(b => b.classList.toggle('on', b.dataset.scope === S.scope));
@@ -389,7 +395,8 @@ function renderStatus() {
   if (s.lastRefresh) parts.push(`<span>${vis.length} active PR${vis.length === 1 ? '' : 's'} across ${repoCount} repo${repoCount === 1 ? '' : 's'}</span>`);
   if (hiddenCount) parts.push(`<span>${hiddenCount} hidden</span>`);
   if (S.settings) parts.push(`<span>auto-refresh ${Math.round(S.settings.refreshSeconds / 60 * 10) / 10}m · merge re-check ${S.settings.mergeCheckMinutes}m</span>`);
-  parts.push('<span>Row order stays fixed until Refresh (R)</span>');
+  parts.push(mergeOrderRanks.size ? '<span>Verified merge order first; other rows stay fixed until Refresh (R)</span>'
+    : '<span>Row order stays fixed until Refresh (R)</span>');
   if (s.mergeCheckStatus) parts.push(`<span>${esc(s.mergeCheckStatus)}</span>`);
   if (S.pendingSnapshot || S.rowsPending || S.runRelocations.size) parts.push('<span>Table updates paused while interacting with rows</span>');
   if (S.lane && vis.some(p => S.laneRetained.has(p.key) && p.lane !== S.lane))
@@ -485,7 +492,7 @@ function renderRowsContent(whenIdle = false) {
     return;
   }
   if (S.lane === 'completed') return renderCompletedRows();
-  const shown = laneVisible(vis);
+  const shown = mergeOrderSorted(laneVisible(vis));
   if (S.lane) shown.forEach(p => S.laneRetained.add(p.key));
   if (!shown.length) {
     rows.innerHTML = '';
@@ -1406,7 +1413,7 @@ function renderPr(p, meta) {
       <div class="c-pr" data-act="toggle" role="button" tabindex="0" aria-expanded="${open}">${svg('chev').replace('<svg', '<svg class="chev"')}
         <div class="prmain">
           <div class="title" title="${esc(p.title)}">${esc(p.title)}</div>
-          <div class="meta">${tags.join('')}${metaBits.join('<span class="sep">·</span>')}</div>
+          <div class="meta">${mergeOrderBadge(p.key)}${tags.join('')}${metaBits.join('<span class="sep">·</span>')}</div>
         </div>
       </div>
       ${GATES.map((g) => gateCell(ignoredDraft(p) ? { gates: {} } : p, g)).join('')}
@@ -2344,6 +2351,7 @@ async function onDrawerAction(act, el) {
 // ------------------------------------------------------------------ wiring
 function wire() {
   wireInvestigation();
+  wireMergeOrder();
   const rows = $('#rows');
   $('#speechDialog').addEventListener('cancel', e => { e.preventDefault(); void closeSpeechSetup(); });
   $('#speechDialog').addEventListener('click', e => {

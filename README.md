@@ -61,6 +61,12 @@ amber.
 Needs Human highlights available human work; it is not a guarantee that the
 merge preview is current or complete, or that every policy is known or green.
 
+Open the **Needs Human** lane and choose **Analyze merge order** to find a
+locally verified order for the visible PRs targeting one branch. The app
+labels the verified rows without merging or changing anything in Azure DevOps.
+See [Merge-order analysis](docs/usage.md#merge-order-analysis) for the local
+Docker and Go prerequisites.
+
 ### Inline Copilot Fix
 
 ![A blocked PR expanded with an inline Copilot run panel showing synthetic demo output and a Cancel run button](docs/images/copilot-fix-inline.png)

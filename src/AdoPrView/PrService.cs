@@ -430,6 +430,8 @@ public sealed partial class PrService
         try { head = await headT; } catch (Exception ex) { headError = "Cannot verify merge target: " + ex.Message; }
 
         var createdBy = pr["createdBy"];
+        var iterations = await itersT;
+        var latestIteration = Arr(iterations["value"]).MaxBy(i => I(i["id"]));
         var view = new PrView
         {
             Key = $"{repoId}:{prId}",
@@ -443,6 +445,9 @@ public sealed partial class PrService
             RepoId = repoId,
             SourceBranch = Branch(S(pr["sourceRefName"])),
             TargetBranch = Branch(targetRef),
+            TargetRef = targetRef,
+            MergeOrderSourceCommit = S(latestIteration?["sourceRefCommit"]?["commitId"]),
+            MergeOrderIteration = I(latestIteration?["id"]),
             Author = new Person(S(createdBy?["displayName"]), S(createdBy?["uniqueName"]), S(createdBy?["id"])),
             IsMine = S(createdBy?["id"]).Equals(meId, StringComparison.OrdinalIgnoreCase),
             IsDraft = B(pr["isDraft"]),
@@ -466,9 +471,9 @@ public sealed partial class PrService
             view.Reviewers.Add(new ReviewerView(S(r["displayName"]), I(r["vote"]) ?? 0, B(r["isRequired"]), B(r["isContainer"]), S(r["id"])));
 
         await ParsePoliciesAsync(view, await evalsT);
-        ParseThreads(view, await threadsT, await itersT, S(pr["lastMergeSourceCommit"]?["commitId"]), ReviewBotFor(_store.Current.ReviewBot, repo.Org));
+        ParseThreads(view, await threadsT, iterations, S(pr["lastMergeSourceCommit"]?["commitId"]), ReviewBotFor(_store.Current.ReviewBot, repo.Org));
         Classify(view);
-        SetReviewVote(view, pr, await itersT, await evalsT, meId);
+        SetReviewVote(view, pr, iterations, await evalsT, meId);
         return view;
     }
 

@@ -432,6 +432,21 @@ static class ExplainTests
             f.SourceHead = Fixture.Source; f.TargetHead = "";
             await Throws<InvalidDataException>(() => context.VerifyAsync(default));
         });
+        await test("merge order reads fresh iteration and live target without relying on the ADO merge preview", async () =>
+        {
+            using var f = new Fixture { FreshDraft = false, SourcePreview = Fixture.Target, TargetPreview = Fixture.Target, TargetHead = Fixture.Base };
+            var pin = await f.Service.ReadMergeOrderPinAsync(f.Pr, default);
+            Check(pin.Revision.SourceCommit == Fixture.Source && pin.Revision.TargetCommit == Fixture.Base &&
+                pin.Revision.Iteration == 4 && f.Urls.All(url => !url.Contains("/changes", StringComparison.Ordinal)),
+                "Merge order used cached preview values or fetched unnecessary source inventory");
+            f.TargetHead = Fixture.Target;
+            var next = await f.Service.ReadMergeOrderPinAsync(f.Pr, default);
+            Check(next.Revision.TargetCommit != pin.Revision.TargetCommit, "A moved target was not observed");
+            f.SourceHead = Fixture.Target;
+            await Throws<InvalidOperationException>(() => f.Service.ReadMergeOrderPinAsync(f.Pr, default));
+            f.SourceHead = Fixture.Source; f.FreshDraft = true;
+            await Throws<InvalidOperationException>(() => f.Service.ReadMergeOrderPinAsync(f.Pr, default));
+        });
         await test("Explain invalid paths/sides/ranges cannot change repository/revision or issue HTTP requests", async () =>
         {
             using var f = new Fixture();
@@ -691,7 +706,7 @@ static class ExplainTests
         public Func<HttpRequestMessage, HttpResponseMessage?>? AdditionalResponse;
         public JsonArray? ChangeEntries;
         public string? MissingAfterPath;
-        public string? Mismatch, OriginalPath, ContentOverride, TargetPreview, SourceHead, TargetHead;
+        public string? Mismatch, OriginalPath, ContentOverride, SourcePreview, TargetPreview, SourceHead, TargetHead;
         public string Kind = "edit";
         public string FreshStatus = "active";
         public bool FreshDraft = true;
@@ -731,7 +746,7 @@ static class ExplainTests
                     sourceRefName = "refs/heads/retry", targetRefName = Retargeted ? "refs/heads/other" : "refs/heads/main",
                     repository = new { id = Mismatch == "repo" ? ProjectId : RepoId, project = new { id = Mismatch == "project" ? RepoId : ProjectId } },
                     forkSource = Mismatch == "fork" ? new { repository = new { id = ProjectId } } : null,
-                    lastMergeSourceCommit = new { commitId = source }, lastMergeTargetCommit = TargetPreview is null ? null : new { commitId = TargetPreview } };
+                    lastMergeSourceCommit = new { commitId = SourcePreview ?? source }, lastMergeTargetCommit = TargetPreview is null ? null : new { commitId = TargetPreview } };
             else if (uri.AbsolutePath.EndsWith("/iterations")) result = new { value = new[] { iteration } };
             else if (uri.AbsolutePath.EndsWith("/refs"))
             {

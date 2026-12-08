@@ -78,6 +78,8 @@ public sealed class AdoClient
     }
 
     public Task<JsonNode> GetAsync(string url, CancellationToken ct = default) => SendJsonAsync(HttpMethod.Get, url, null, ct);
+    internal async Task<string> GetGitAuthorizationAsync(CancellationToken ct) =>
+        (await _getToken(false).WaitAsync(ct)).ToString();
     internal async Task<JsonNode> GetBoundedJsonAsync(string url, int maxBytes, CancellationToken ct)
     {
         using var response = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url)
