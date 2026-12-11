@@ -557,6 +557,7 @@ public sealed partial class PrService
     static bool ReviewAwaitingHuman(PolicyView policy) =>
         policy.StatusDescription is string description &&
         (description.Contains("Missing Approvals", StringComparison.OrdinalIgnoreCase) ||
+         description.Contains("Owner approval is stale", StringComparison.OrdinalIgnoreCase) ||
          description.Contains("human sign-off is required", StringComparison.OrdinalIgnoreCase) ||
          Regex.IsMatch(description, @"(?i)waiting on reviewer(?:\(s\)|s)? to approve"));
 
