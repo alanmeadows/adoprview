@@ -692,6 +692,25 @@ static class MergeChecksTests
             Check(f.Patches.SequenceEqual([p.Key]) && !result.Requested, "Manual action duplicated scheduled restart");
         });
 
+        await test("successful manual merge re-check consumes an outstanding force sweep after a current read-back", async () =>
+        {
+            using var f = new Fixture();
+            var prs = Enumerable.Range(1, 5).Select(id => f.Add(id: id)).ToArray();
+            await f.Service.RefreshAsync(forceMergeCheck: true);
+            Check(f.Patches.Count == 4, "Fixture did not leave one forced re-check deferred");
+            var deferred = prs.Single(p => !f.Patches.Contains(p.Key));
+            deferred.Preview = Fixture.New;
+            f.BeforePrRead = (pr, n) => { if (pr == deferred && n == 4) f.Complete(pr); };
+
+            var result = await f.Service.RestartMergeAsync(deferred.Key);
+            Check(result.Requested && f.Patches.Count == 5 && f.View(deferred).Gates["merge"].Label == "Clean" &&
+                !f.View(deferred).MergeRecheckAwaitingEvidence, "Manual re-check did not observe a current result");
+
+            f.Clock.Advance(TimeSpan.FromMinutes(10));
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 5, "Automatic refresh replayed the deferred sweep after a successful manual re-check");
+        });
+
         await test("only explicit refresh marks snapshots for a reorder; row updates and merge sweeps do not", async () =>
         {
             using var f = new Fixture();

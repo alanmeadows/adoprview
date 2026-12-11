@@ -278,6 +278,8 @@ public sealed partial class PrService
         }
         catch (AdoRequestSkippedException) { return skipped; }
 
+        // An accepted manual request also satisfies any outstanding forced sweep.
+        if (!automatic) check.ForceHandled = _mergeForce;
         check.RequestedAt = _time.GetUtcNow();
         check.NextAttempt = check.RequestedAt.Value + MergeCadence;
         check.Error = null;
