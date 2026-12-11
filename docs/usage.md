@@ -678,6 +678,10 @@ available when its PR is filtered out or stops being monitored. Failures provide
 
 Completed videos play inline with controls and seeking. **Copy MP4 path** copies
 the actual local file under `%LOCALAPPDATA%\AdoPrView\Videos\completed`.
+Use **Dismiss** on a finished video entry below the PR list to stop playback
+and remove it from that list. The MP4 stays on disk, and you can still play or
+copy its path by expanding the PR again. A new generation can appear below the
+list as usual.
 Private storyboards, inspected-path evidence, narration and scene images are
 retained under `Videos\jobs`; treat these as potentially sensitive code-derived
 artifacts. Results in the dashboard last until app exit; completed files remain
