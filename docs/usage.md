@@ -228,13 +228,19 @@ guarantee of the optimal order or of Azure DevOps' merge engine or policies.
 Git for Windows 2.38 or later simulates the pinned merges. The validator uses
 installed Go (1.20 or later, and new enough for the project) on the host set in
 **Settings > Copilot Fix**. On Windows, put `go.exe` on the app's PATH. In WSL,
-select the exact distro; it needs `/usr/bin/python3`, installed Linux Go on
-PATH or in a conventional Go bin directory, and access to the app's Windows
-temporary run directory. There is no host or distro fallback and no checkout
-path to configure for analysis.
+select the exact distro. It needs installed Linux Go on PATH or in a
+conventional Go bin directory, access to the app's Windows temporary run
+directory, and standard Linux process tools (`unshare --map-current-user` and
+GNU `timeout`). If user/PID namespaces are disabled, the app cannot confirm
+cleanup on that distro and reports validation unavailable. Python is not
+required. There is no host or distro fallback and no checkout path to configure
+for analysis.
 
 Go runs without the Git fetch credentials, your `GOFLAGS`, toolchain downloads,
-remote dependency downloads, or cgo. It uses vendored dependencies or reads the
+or remote dependency downloads. It uses installed Go's cgo default and finds
+compilers on that host's PATH. If cgo is disabled and the packages need it, the
+app reports validation unavailable instead of ranking a check that skips them.
+Go uses vendored dependencies or reads the
 default Go download cache (`~/go/pkg/mod/cache/download`) as a local file
 proxy, writing only to disposable Go caches. Uncached dependencies, external
 local replacements, symlinks and submodules can make validation unavailable.

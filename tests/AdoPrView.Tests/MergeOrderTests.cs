@@ -150,10 +150,11 @@ internal static class MergeOrderTests
                 var command = MergeOrderGo.WindowsCommand(executable!, root, ["-C", "src/a b", "vet", "./..."]);
                 Check(command.FileName == executable && command.ArgumentList.SequenceEqual(["-C", "src/a b", "vet", "./..."]) &&
                     command.Environment["GOTOOLCHAIN"] == "local" && command.Environment["GOFLAGS"] == "" &&
+                    !command.Environment.ContainsKey("CGO_ENABLED") &&
                     !command.Environment.ContainsKey("GIT_CONFIG_VALUE_0"), "Unexpected native Go invocation or inherited auth");
                 settings.FixBackend = "wsl";
                 var wsl = MergeOrderGo.WslCommand(settings.FixHost().Distro!, root, Guid.NewGuid().ToString("N"), ["version"]);
-                Check(wsl.ArgumentList.Take(6).SequenceEqual(["--distribution", "Fixture Distro", "--cd", root, "--exec", "/usr/bin/python3"]) &&
+                Check(wsl.ArgumentList.Take(6).SequenceEqual(["--distribution", "Fixture Distro", "--cd", root, "--exec", "/bin/sh"]) &&
                     !wsl.Environment.ContainsKey("WSLENV"), "Unexpected WSL distro, path, or environment");
                 settings.WslDistro = "";
                 Reject<ArgumentException>(() => settings.FixHost());
@@ -169,23 +170,29 @@ internal static class MergeOrderTests
         var root = Directory.CreateTempSubdirectory("adoprview-merge-order-stop-").FullName;
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var receipt = Guid.NewGuid().ToString("N");
-        var command = MergeOrderGo.WslCommand(distro, root, receipt, ["-I", "-S", "-c", """
-            import pathlib, subprocess, time
-            child = subprocess.Popen(["/usr/bin/sleep", "60"], start_new_session=True)
-            marker = pathlib.Path("pending")
-            marker.write_text(str(child.pid))
-            marker.rename("descendant")
-            time.sleep(60)
-            """]);
+        var command = MergeOrderGo.WslCommand(distro, root, receipt, ["-c", """
+            /usr/bin/setsid /bin/sh -c '
+                # /proc is mounted from the distro, so read reports the PID as seen from outside our namespace.
+                IFS=" " read -r outside rest < /proc/self/stat
+                printf "%s\n" "$outside" > pending
+                /usr/bin/mv pending descendant
+                exec /usr/bin/sleep 60
+            ' &
+            wait
+            """.Replace("\r\n", "\n")]);
         var script = command.ArgumentList.IndexOf("-c") + 1;
         command.ArgumentList[script] = command.ArgumentList[script]
-            .Replace("go = shutil.which(\"go\", path=path)", "go = \"/usr/bin/python3\"", StringComparison.Ordinal);
+            .Replace("go=$(PATH=\"$path\" command -v go) || finish 127", "go=/bin/sh", StringComparison.Ordinal);
         var running = MergeOrderGo.RunWslAsync(command, root, receipt, limit.Token);
         try
         {
             var marker = Path.Combine(root, "descendant");
             while (!File.Exists(marker) && !running.IsCompleted) await Task.Delay(25, limit.Token);
-            Check(File.Exists(marker), "The WSL fixture never started a Linux descendant");
+            if (!File.Exists(marker))
+            {
+                var result = await running;
+                throw new InvalidOperationException($"The WSL fixture exited before starting a Linux descendant ({result.ExitCode}): {result.Error}");
+            }
             limit.Cancel();
             await ExpectCancelled();
             Check(File.Exists(Path.Combine(root, receipt + ".done")), "Missing Linux cleanup receipt");
@@ -265,6 +272,9 @@ internal static class MergeOrderTests
                 Write(mod, "module synthetic.example/fixture\n\ngo 1.20\n"u8.ToArray());
             Write("fixture.go", "package fixture\n"u8.ToArray());
             var baseline = await Commit("baseline");
+            await Fixture("checkout", "-b", "cgo", baseline);
+            Write("native.go", "package fixture\n\n/*\nstatic int number(void) { return 7; }\n*/\nimport \"C\"\n\nfunc Native() int { return int(C.number()) }\n"u8.ToArray());
+            var cgoCommit = await Commit("cgo peer");
             await Fixture("checkout", "-b", "first", baseline);
             Write("shared.txt", "first\n"u8.ToArray());
             var first = await Commit("first");
@@ -356,6 +366,11 @@ internal static class MergeOrderTests
                 Check(ready.Status == "passed", ready.Detail);
                 var passed = await real.CheckAsync(baseline, ct);
                 Check(passed.Status == "passed", passed.Detail);
+                var cgoState = await new MergeOrderGo(host).RunAsync(validatorRoot, ["env", "CGO_ENABLED"], ct);
+                var cgo = await real.CheckAsync(cgoCommit, ct);
+                Check(cgoState.Text == "1" ? cgo.Status == "passed" : cgoState.Text == "0" &&
+                    cgo.Status == "unavailable" && cgo.Detail.Contains("C compiler", StringComparison.Ordinal),
+                    $"Expected Go's native cgo default ({cgoState.Text}) to be honored: {cgo.Status}: {cgo.Detail}");
                 Check(!Directory.EnumerateDirectories(validatorRoot).Any(dir => Guid.TryParseExact(Path.GetFileName(dir), "N", out _)),
                     "Successful tool run leaked its trial tree");
             }

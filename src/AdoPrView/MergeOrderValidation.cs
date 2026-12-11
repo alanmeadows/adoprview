@@ -21,10 +21,11 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
     string? nativeSearchPath = null) : IMergeOrderValidator
 {
     readonly MergeOrderGo _go = new(host, nativeSearchPath);
+    bool _cgoEnabled;
     internal bool CleanupUnconfirmed { get; private set; }
 
     static readonly Regex PrerequisiteFailure = new(
-        @"module lookup disabled|GOPROXY=off|reading file:|requires go >=|requires go[0-9]|go: download go|go.sum entry|no such tool|executable file not found|no space left on device|signal: killed|resource temporarily unavailable|failed to create new OS thread|permission denied",
+        @"module lookup disabled|GOPROXY=off|reading file:|requires go >=|requires go[0-9]|go: download go|go.sum entry|no such tool|C compiler .* not found|executable file not found|no space left on device|signal: killed|resource temporarily unavailable|failed to create new OS thread|permission denied",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly Regex GoVersion = new(@"^go version go(\d+\.\d+)", RegexOptions.CultureInvariant);
 
@@ -37,12 +38,17 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
             InitScratch(work);
             var version = await _go.RunAsync(work, ["version"], limit.Token);
             if (version.ExitCode == 125 && host.Backend == "wsl")
-                return Unavailable($"Could not start the validator in {_go.Label}. Check the distro, /usr/bin/python3, and access to the temporary Windows directory.");
+                return Unavailable($"Could not start the validator in {_go.Label}. Check access to the temporary Windows directory, util-linux unshare, GNU timeout, and permission to create user/PID namespaces.");
             var match = GoVersion.Match(version.Text);
             if (version.ExitCode != 0 || version.Overflow || !match.Success)
                 return Unavailable($"Could not run installed Go on {_go.Label}. Check that Go is on that host's PATH.");
-            return Version.TryParse(match.Groups[1].Value, out var installed) && installed >= new Version(1, 20)
-                ? new("passed", "") : Unavailable($"Install Go 1.20 or later on {_go.Label} for merge-order validation.");
+            if (!Version.TryParse(match.Groups[1].Value, out var installed) || installed < new Version(1, 20))
+                return Unavailable($"Install Go 1.20 or later on {_go.Label} for merge-order validation.");
+            var cgo = await _go.RunAsync(work, ["env", "CGO_ENABLED"], limit.Token);
+            if (cgo.ExitCode != 0 || cgo.Overflow || cgo.Text is not ("0" or "1"))
+                return Unavailable($"Could not determine installed Go's cgo default on {_go.Label}.");
+            _cgoEnabled = cgo.Text == "1";
+            return new("passed", "");
         }
         catch (MergeOrderCleanupException) { CleanupUnconfirmed = true; throw; }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -76,6 +82,17 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
             var result = new MergeOrderCheck("passed", $"Go vet passed in all {modules.Length} tracked Go module(s).");
             foreach (var dir in dirs)
             {
+                if (!_cgoEnabled)
+                {
+                    // Discover files Go would include with cgo, without compiling anything or altering the vet environment.
+                    var cgo = await _go.RunAsync(trial, ["-C", dir, "list", "-deps",
+                        "-f", "{{if and (not .Standard) .CgoFiles}}cgo{{end}}", "./..."], token, probeCgo: true);
+                    if (cgo.ExitCode == MergeOrderGo.TimedOut) return Failure(cgo);
+                    if (cgo.ExitCode != 0 || cgo.Overflow)
+                        return Unavailable($"Could not determine whether cgo is needed on {_go.Label} with offline dependencies.");
+                    if (cgo.Text.Length != 0)
+                        return Unavailable($"Installed Go has cgo disabled on {_go.Label}, but packages need cgo. Install the C compiler expected by Go on that host's PATH.");
+                }
                 var vet = await _go.RunAsync(trial, ["-C", dir, "vet", "./..."], token);
                 if (vet.ExitCode == 0 && !vet.Overflow) continue;
                 var failure = Failure(vet);
@@ -132,7 +149,7 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
     {
         if (result.ExitCode == MergeOrderGo.TimedOut) return new("notChecked", "The Go validation step exceeded its time limit.");
         if (result.Overflow || result.ExitCode != 1 || PrerequisiteFailure.IsMatch(result.Error))
-            return Unavailable($"Go could not complete offline validation on {_go.Label}. Check the installed toolchain and cached dependencies.");
+            return Unavailable($"Go could not complete offline validation on {_go.Label}. Check the installed toolchain, C compiler prerequisites, and cached dependencies.");
         return new("checkFailed", "Go rejected at least one tracked module at the cumulative prefix tried.");
     }
 
@@ -146,31 +163,33 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
     string? _nativeGo;
     internal string Label => host.Backend == "wsl" ? $"WSL ({host.Distro})" : "Windows";
 
-    internal static string? FindWindowsGo(string? searchPath)
+    static IEnumerable<string> WindowsPath(string? searchPath)
     {
         foreach (var entry in (searchPath ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
             var directory = entry.Trim().Trim('"');
             if (!Path.IsPathFullyQualified(directory) || directory.StartsWith(@"\\", StringComparison.Ordinal)) continue;
-            var candidate = Path.Combine(directory, "go.exe");
-            if (File.Exists(candidate)) return Path.GetFullPath(candidate);
+            yield return directory;
         }
-        return null;
     }
 
-    internal Task<MergeOrderCommand> RunAsync(string directory, string[] args, CancellationToken ct)
+    internal static string? FindWindowsGo(string? searchPath) =>
+        WindowsPath(searchPath).Select(directory => Path.Combine(directory, "go.exe")).FirstOrDefault(File.Exists) is { } go
+            ? Path.GetFullPath(go) : null;
+
+    internal Task<MergeOrderCommand> RunAsync(string directory, string[] args, CancellationToken ct, bool probeCgo = false)
     {
         if (host is ("wsl", { Length: > 0 } distro))
         {
             var receipt = Guid.NewGuid().ToString("N");
-            return RunWslAsync(WslCommand(distro, directory, receipt, args), directory, receipt, ct);
+            return RunWslAsync(WslCommand(distro, directory, receipt, args, probeCgo), directory, receipt, ct);
         }
         if (host.Backend != "windows-native")
             return Task.FromResult(new MergeOrderCommand(125, [], "", false));
         var path = nativeSearchPath ?? Environment.GetEnvironmentVariable("PATH");
         _nativeGo ??= FindWindowsGo(path);
         if (_nativeGo is null) return Task.FromResult(new MergeOrderCommand(127, [], "", false));
-        var info = WindowsCommand(_nativeGo, directory, args);
+        var info = WindowsCommand(_nativeGo, directory, args, path, probeCgo);
         return Task.Run(() =>
         {
             try
@@ -182,14 +201,15 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
         }, ct);
     }
 
-    internal static ProcessStartInfo WindowsCommand(string go, string directory, string[] args)
+    internal static ProcessStartInfo WindowsCommand(string go, string directory, string[] args, string? searchPath = null, bool probeCgo = false)
     {
         var info = CleanCommand(go, directory);
         var env = info.Environment;
         var home = Path.Combine(directory, "home");
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var cached = Path.Combine(userProfile, "go", "pkg", "mod", "cache", "download");
-        env["PATH"] = Path.GetDirectoryName(go) + ";" + Environment.SystemDirectory;
+        env["PATH"] = string.Join(Path.PathSeparator, new[] { Path.GetDirectoryName(go)!, Environment.SystemDirectory }
+            .Concat(WindowsPath(searchPath)).Distinct(StringComparer.OrdinalIgnoreCase));
         env["HOME"] = env["USERPROFILE"] = env["APPDATA"] = env["LOCALAPPDATA"] = home;
         env["TEMP"] = env["TMP"] = Path.Combine(directory, "tmp");
         env["GOCACHE"] = Path.Combine(directory, "build-cache");
@@ -200,8 +220,9 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
         foreach (var (key, value) in new (string, string)[] {
             ("GOENV", "off"), ("GOTOOLCHAIN", "local"), ("GOWORK", "off"), ("GOFLAGS", ""), ("GOSUMDB", "off"),
             ("GONOPROXY", "none"), ("GOVCS", "*:off"), ("GOAUTH", "off"), ("GOTELEMETRY", "off"),
-            ("CGO_ENABLED", "0"), ("GOMAXPROCS", "2"),
+            ("GOMAXPROCS", "2"),
         }) env[key] = value;
+        if (probeCgo) env["CGO_ENABLED"] = "1";
         foreach (var arg in args) info.ArgumentList.Add(arg);
         return info;
     }
@@ -215,11 +236,12 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
         return info;
     }
 
-    internal static ProcessStartInfo WslCommand(string distro, string directory, string receipt, string[] args)
+    internal static ProcessStartInfo WslCommand(string distro, string directory, string receipt, string[] args, bool probeCgo = false)
     {
         var info = CleanCommand(WslCopilotRunTransport.WslExecutable, Environment.SystemDirectory);
         foreach (var arg in new[] { "--distribution", distro, "--cd", directory, "--exec",
-            "/usr/bin/python3", "-I", "-S", "-c", WslSupervisor.Replace("\r\n", "\n"), receipt }.Concat(args))
+            "/bin/sh", "-c", WslSupervisor.Replace("\r\n", "\n"), "adoprview-merge-order", receipt, probeCgo ? "probe" : "vet",
+            WslNamespace.Replace("\r\n", "\n") }.Concat(args))
             info.ArgumentList.Add(arg);
         return info;
     }
@@ -264,87 +286,57 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
         }
     }
 
-    // The supervisor owns Linux children independently of wsl.exe, even if the client disappears.
+    // unshare waits for PID 1; when PID 1 exits the kernel kills/reaps the whole namespace, including new process groups.
     const string WslSupervisor = """
-        import ctypes, os, pathlib, pwd, select, shutil, signal, subprocess, sys, time
+        root=$PWD receipt=$PWD/$1 mode=$2 namespace=$3
+        shift 3
+        cd / || exit 125
+        (set -C; : > "$receipt.started") || exit 125
+        finish() { (set -C; : > "$receipt.done") || exit 125; exit "$1"; }
+        [ -x /usr/bin/unshare ] && [ -x /usr/bin/timeout ] || finish 125
+        /usr/bin/timeout --foreground 1 /bin/true >/dev/null 2>&1 || finish 125
+        path= savedIFS=$IFS
+        IFS=:
+        set -f
+        for dir in $PATH; do
+            case "$dir" in /mnt/*) ;; /*) path="${path:+$path:}$dir";; esac
+        done
+        IFS=$savedIFS
+        path="${path:+$path:}/usr/local/go/bin:$HOME/go/bin:/usr/local/bin:/usr/bin:/bin"
+        go=$(PATH="$path" command -v go) || finish 127
+        case "$go" in /*) [ -x "$go" ] || finish 127;; *) finish 127;; esac
+        cache=$HOME/go/pkg/mod/cache/download
+        proxy=off
+        case "$cache" in
+            *[!a-zA-Z0-9._~/-]*) ;;
+            /*) if [ -d "$cache" ]; then proxy="file://$cache"; fi;;
+        esac
+        set -- "$go" "$@"
+        if [ "$mode" = probe ]; then set -- CGO_ENABLED=1 "$@"; fi
+        /usr/bin/unshare --map-current-user --pid --fork --kill-child=SIGKILL -- /usr/bin/env -i \
+            PATH="$path" HOME="$root/home" TMPDIR="$root/tmp" GOCACHE="$root/build-cache" GOMODCACHE="$root/module-cache" \
+            GOPATH="$root/home/go" GOPROXY="$proxy" GOENV=off GOTOOLCHAIN=local GOWORK=off GOFLAGS= GOSUMDB=off GONOPROXY=none \
+            GOVCS='*:off' GOAUTH=off GOTELEMETRY=off GOMAXPROCS=2 \
+            /bin/sh -c "$namespace" adoprview-go "$root" "$@"
+        status=$?
+        case "$status" in
+            0|124) finish "$status";;
+            10) finish 1;;
+            1|125|126|127) finish 125;;
+            *) exit 125;;
+        esac
+        """;
 
-        def supervise():
-            root = pathlib.Path.cwd()
-            os.chdir("/")
-            receipt = root / sys.argv[1]
-            started = receipt.with_suffix(".started")
-            done = receipt.with_suffix(".done")
-            stopping = False
-            def stop(*_):
-                nonlocal stopping
-                stopping = True
-            for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
-                signal.signal(sig, stop)
-            with started.open("x"):
-                pass
-            if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0: # PR_SET_CHILD_SUBREAPER
-                with done.open("x"):
-                    pass
-                return 125
-            user = pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
-            path = ":".join(dict.fromkeys([p for p in os.environ.get("PATH", "").split(":")
-                if p.startswith("/") and not p.startswith("/mnt/")] +
-                ["/usr/local/go/bin", str(user / "go/bin"), "/usr/local/bin", "/usr/bin", "/bin"]))
-            go = shutil.which("go", path=path)
-            if go is None:
-                with done.open("x"):
-                    pass
-                return 127
-            cached = user / "go/pkg/mod/cache/download"
-            env = dict(PATH=str(pathlib.Path(go).parent) + ":/usr/bin:/bin", HOME=str(root / "home"),
-                TMPDIR=str(root / "tmp"), GOCACHE=str(root / "build-cache"), GOMODCACHE=str(root / "module-cache"),
-                GOPATH=str(root / "home/go"), GOPROXY=cached.as_uri() if cached.is_dir() else "off",
-                GOENV="off", GOTOOLCHAIN="local", GOWORK="off", GOFLAGS="", GOSUMDB="off", GONOPROXY="none",
-                GOVCS="*:off", GOAUTH="off", GOTELEMETRY="off", CGO_ENABLED="0", GOMAXPROCS="2")
-            if stopping or select.select([0], [], [], 0)[0]:
-                with done.open("x"):
-                    pass
-                return 124
-            try:
-                proc = subprocess.Popen([go, *sys.argv[2:]], cwd=root, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
-            except OSError:
-                with done.open("x"):
-                    pass
-                return 125
-            expired = False
-            try:
-                deadline = time.monotonic() + 75
-                while not os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
-                    if stopping or time.monotonic() >= deadline or select.select([0], [], [], 0.1)[0]:
-                        expired = True
-                        break
-            finally:
-                # The leader is not reaped until after killing the group, so its PGID cannot be reused.
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                code = proc.wait(timeout=5)
-                deadline = time.monotonic() + 5
-                children = pathlib.Path(f"/proc/self/task/{os.getpid()}/children")
-                while True:
-                    try:
-                        while os.waitpid(-1, os.WNOHANG)[0]:
-                            pass
-                    except ChildProcessError:
-                        break
-                    if time.monotonic() >= deadline:
-                        return 125
-                    for child in children.read_text().split():
-                        try:
-                            os.kill(int(child), signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    time.sleep(0.05)
-            with done.open("x"):
-                pass
-            return 124 if expired else code if code in (0, 1) else 125
-
-        sys.exit(supervise())
+    const string WslNamespace = """
+        [ "$$" -eq 1 ] || exit 125
+        cd "$1" || exit 125
+        shift
+        trap 'exit 124' USR1 HUP INT TERM
+        exec 3<&0
+        # A closed Windows-side stdin and an independent Linux deadline both stop PID 1.
+        (/usr/bin/timeout --foreground 75 /bin/sh -c 'IFS= read -r ignored'; kill -USR1 1) <&3 &
+        /usr/bin/env "$@" </dev/null 3<&- &
+        wait "$!"
+        case "$?" in 0) exit 0;; 1) exit 10;; *) exit 125;; esac
         """;
 }
