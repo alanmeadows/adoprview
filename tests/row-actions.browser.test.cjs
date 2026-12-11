@@ -2555,15 +2555,15 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       // A history-only snapshot (identical active PRs) must not rebuild active rows under a held failed-log selection.
       await select(`#rows [data-key="${key}"] pre.log[data-log]`, `#rows [data-key="${key}"] pre.log[data-log]`);
       const chip = () => evaluate(`document.querySelector('[data-lane="completed"] .n').textContent`);
-      const before = +(await chip());
+      const before = Number.parseInt(await chip(), 10);
       await evaluate(`window.selLog=document.querySelector('#rows [data-key="${key}"] pre.log[data-log]');
         setSnapshot({...S.snap,revision:(S.snap.revision||0)+1,completedWarnings:['Synthetic history warning'],
           completed:[{key:'history-only:1',id:1,title:'History only',url:'https://example.invalid/1',org:'o',project:'p',repo:S.snap.prs[0].repo,
             repoId:'r',author:'a',isMine:true,isHidden:false,closed:new Date().toISOString(),closedBy:null},...(S.snap.completed||[])]});
         updateCopilotRun({...S.runs.get('sel-new'),output:S.runs.get('sel-new').output+'live\\n',outputOffset:S.runs.get('sel-new').outputOffset+5,revision:4});`);
       await frame();
-      assert.deepEqual([await intact(), await evaluate('window.selLog.isConnected && !S.pendingSnapshot && !S.rowsPending'), +(await chip())],
-        [true, true, before + 1], 'History-only snapshot updates the Completed count without rebuilding the selected active row');
+      assert.deepEqual([await intact(), await evaluate('window.selLog.isConnected && !S.pendingSnapshot && !S.rowsPending'), await chip()],
+        [true, true, `${before + 1}+`], 'History-only snapshot updates the partial Completed count without rebuilding the selected active row');
       assert.match(await evaluate(`document.querySelector('#rows [data-key="${key}"] .copilot-run[data-run-id="sel-new"] .run-output').textContent`), /live/,
         'Run output keeps streaming while the unrelated selection is held');
       await evaluate('window.getSelection().removeAllRanges()');
@@ -2704,13 +2704,13 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       await click(await point(key, '.row [data-act="triage"]')); await frame();
       await move(10, 10); await evaluate('document.activeElement?.blur()'); await frame();
       const chip = () => evaluate(`document.querySelector('[data-lane="completed"] .n').textContent`);
-      assert.equal(await chip(), '2');
+      assert.equal(await chip(), '2+');
       assert.doesNotMatch(await evaluate(`document.querySelector('#rows').innerHTML`), /data-completed/, 'All stays active-only');
       await evaluate(`(()=>{const p=S.snap.prs.find(p=>p.key==='${key}');
         setSnapshot({...S.snap,orderRevision:(S.snap.orderRevision||0)+1,prs:S.snap.prs.filter(x=>x!==p),
           completed:[{key:p.key,id:p.id,title:p.title,url:p.url,org:p.org,project:p.project,repo:p.repo,repoId:p.repoId,author:p.author,isMine:p.isMine,isHidden:false,closed:new Date().toISOString(),closedBy:null},...S.snap.completed]});})()`);
       await frame();
-      assert.equal(await chip(), '3', 'History-only change updates the chip');
+      assert.equal(await chip(), '3+', 'History-only change updates the partial count');
       assert.match(await evaluate(`document.querySelector('#runShelf').textContent`), /!101/);
       await click(await point(key, '.run-heading')); await frame();
       const launchers = await evaluate(`[...document.querySelectorAll('[data-key="${key}"] [data-act]')].map(e=>e.dataset.act).filter(a=>['triage','pop','autocomplete','approve','explain','tiktokPr'].includes(a))`);
@@ -4101,7 +4101,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       try {
         await click(await elementPoint('#settingsBtn')); await frame();
         await evaluate(`window.readDraftFields=()=>({
-          ...Object.fromEntries(['triageInstructions','refreshSeconds','mergeCheckMinutes','mergeStrategy',
+          ...Object.fromEntries(['triageInstructions','refreshSeconds','mergeCheckMinutes','completedHistoryLimit','mergeStrategy',
             ...(document.querySelector('#additionalTriageInstructions')?['additionalTriageInstructions']:[])].map(id=>[id,document.getElementById(id).value])),
           ...Object.fromEntries(['notifications','sound','ignoreDrafts','deleteSourceBranch','transitionWorkItems'].map(id=>[id,document.getElementById(id).checked])),
           nativeRepoDirectories:Object.fromEntries([...document.querySelectorAll('[data-native-repo]')].map(e=>[e.dataset.nativeRepo,e.value]))
@@ -4110,6 +4110,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         if(document.querySelector('#additionalTriageInstructions'))document.querySelector('#additionalTriageInstructions').value='Unsaved additive instructions\\n';
         document.querySelector('#refreshSeconds').value='333';
         document.querySelector('#mergeCheckMinutes').value='23';
+        document.querySelector('#completedHistoryLimit').value='0';
         document.querySelector('#mergeStrategy').value='rebase';
         for(const id of ['notifications','sound','deleteSourceBranch','transitionWorkItems'])document.getElementById(id).checked=false;
         document.querySelector('#ignoreDrafts').checked=true;
@@ -4143,7 +4144,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
           window.denyDraftMethod='';document.querySelector('#toasts').replaceChildren();`);
         await click(await elementPoint('[data-dact="save"]')); await frame();
         const expected = await evaluate('window.expectedDraftFields');
-        const committed = { ...saved, ...expected, refreshSeconds: 334, mergeCheckMinutes: 23,
+        const committed = { ...saved, ...expected, refreshSeconds: 334, mergeCheckMinutes: 23, completedHistoryLimit: 0,
           autoComplete: { ...saved.autoComplete, mergeStrategy: expected.mergeStrategy,
             deleteSourceBranch: expected.deleteSourceBranch, transitionWorkItems: expected.transitionWorkItems } };
         for (const name of ['mergeStrategy','deleteSourceBranch','transitionWorkItems']) delete committed[name];
@@ -4171,6 +4172,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
           assert.deepEqual(await evaluate('S.settings'), committed, 'Fresh boot reads only confirmed synthetic host settings');
           assert.equal(await evaluate(`document.querySelector('#triageInstructions').value`), 'Unsaved Custom Ask\n');
           assert.equal(await evaluate(`document.querySelector('#refreshSeconds').value`), '334');
+          assert.equal(await evaluate(`document.querySelector('#completedHistoryLimit').value`), '0');
           assert.equal(await evaluate(`document.querySelector('[data-native-repo]').value`), Object.values(committed.nativeRepoDirectories)[0]);
           assert.equal(await evaluate(`S.settings.wslDistro`), 'Legacy-Ubuntu');
           assert.deepEqual(await evaluate(`S.settings.wslRepoDirectories`), { 'legacy/project/repo': '/legacy/checkout' });

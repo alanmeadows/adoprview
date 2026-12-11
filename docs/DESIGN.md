@@ -193,12 +193,17 @@ real launch.
    The Ready enum value is kept for type stability but no longer assigned.
 
 **Completed** is a separate, read-only `completed` snapshot collection, not a
-lane of active PRs. Each full refresh makes one extra list call per repository
+lane of active PRs. Each full refresh reads each repository
 (`status=completed`, `queryTimeRangeType=closed`, `minTime` 7 days ago,
-`$top=100`) and keeps matches by actual closed date.
-100 raw results add a "may be missing" warning; a denied, timed-out or
-malformed response (no `value` array) adds a repo-labeled "Completed history
-unavailable" warning instead of an error. A PR detail/re-check that reports
+`$top` at most 1000 and no larger than the remaining cap, `$skip` advancing
+by the raw page size) and keeps matches by actual closed date. The
+`completedHistoryLimit` setting defaults to 100 per repository before
+filters; `0` removes the cap, not the date cutoff. A short page ends the read.
+Reaching the cap warns of possible truncation because ADO does not guarantee
+closed-date ordering or return a total. A denied, timed-out, malformed, or
+non-advancing page adds a repo-labeled history warning. Earlier pages remain
+visible with an incomplete history warning, and active PRs are unaffected.
+A PR detail/re-check that reports
 completed with a closed date between the 7-day cutoff and now (invariant-culture
 wire format) moves it into history in the same snapshot, only while its repository
 is still configured; a terminal detail is recorded before any

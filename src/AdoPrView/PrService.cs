@@ -12,7 +12,7 @@ public sealed partial class PrService
     const string BuildTypeId = "0609b952-1397-4640-95ec-e00a01b2c241";
     internal const string AutoCompleteWaiting = "Auto-complete is set; waiting for Azure DevOps to complete the PR.";
     internal static readonly TimeSpan CompletedWindow = TimeSpan.FromDays(7);
-    internal const int CompletedTop = 100;
+    internal const int CompletedPageSize = 1000;
 
     readonly AdoClient _ado;
     readonly SettingsStore _store;
@@ -170,7 +170,7 @@ public sealed partial class PrService
                 {
                     var me = await GetMeAsync(repo.Org);
                     meName = me.Name;
-                    history = CompletedHistoryAsync(repo, me.Id, hidden, since, completed, completedWarnings);
+                    history = CompletedHistoryAsync(repo, me.Id, hidden, since, settings.CompletedHistoryLimit, completed, completedWarnings);
                     var list = await _ado.GetAsync($"{Api(repo.Org, repo.Project)}git/repositories/{Esc(repo.Repo)}/pullrequests?searchCriteria.status=active&$top=1000&api-version=7.1");
                     if (list["value"] is JsonArray { Count: >= 1000 })
                         repoErrors.Add($"{repo.Repo}: Showing the first 1000 active PRs; some PRs may be missing.");
@@ -242,34 +242,55 @@ public sealed partial class PrService
     }
 
     async Task CompletedHistoryAsync(RepoRef repo, string meId, HashSet<string> hidden,
-        DateTimeOffset since, ConcurrentBag<CompletedPr> completed, ConcurrentBag<string> warnings)
+        DateTimeOffset since, int limit, ConcurrentBag<CompletedPr> completed, ConcurrentBag<string> warnings)
     {
+        var skip = 0;
         try
         {
-            // ADO does not guarantee closed-date order, so a capped page is a sample, not "the latest" completions.
-            var list = await _ado.GetAsync($"{Api(repo.Org, repo.Project)}git/repositories/{Esc(repo.Repo)}/pullrequests" +
-                $"?searchCriteria.status=completed&searchCriteria.queryTimeRangeType=closed&searchCriteria.minTime={Esc(since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture))}" +
-                $"&$top={CompletedTop}&api-version=7.1");
-            if (list["value"] is not JsonArray values)
-                throw new AdoException("ADO did not return a completed pull request list.");
-            var now = _time.GetUtcNow();
-            if (values.Count >= CompletedTop)
-                warnings.Add($"{repo.Repo}: Checked {CompletedTop} completions in this repository; some PRs may be missing.");
-            foreach (var pr in values.OfType<JsonNode>())
+            var url = $"{Api(repo.Org, repo.Project)}git/repositories/{Esc(repo.Repo)}/pullrequests" +
+                $"?searchCriteria.status=completed&searchCriteria.queryTimeRangeType=closed&searchCriteria.minTime={Esc(since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture))}";
+            var seen = new HashSet<int>();
+            while (true)
             {
-                if (CompletedAt(pr) is not { } closed || !InWindow(closed, since, now)) continue;
-                var createdBy = pr["createdBy"];
-                var mine = S(createdBy?["id"]).Equals(meId, StringComparison.OrdinalIgnoreCase);
-                if (I(pr["pullRequestId"]) is not int id) continue;
-                var repoId = S(pr["repository"]?["id"]);
-                var key = $"{repoId}:{id}";
-                var closedBy = S(pr["closedBy"]?["displayName"]);
-                completed.Add(new(key, id, S(pr["title"]), $"{repo.WebUrl}/pullrequest/{id}", repo.Org, repo.Project,
-                    S(pr["repository"]?["name"]), repoId, new Person(S(createdBy?["displayName"]), S(createdBy?["uniqueName"]), S(createdBy?["id"])),
-                    mine, hidden.Contains(key), closed, closedBy.Length == 0 ? null : closedBy));
+                var top = limit == 0 ? CompletedPageSize : Math.Min(CompletedPageSize, limit - skip);
+                var list = await _ado.GetAsync(FormattableString.Invariant($"{url}&$top={top}&$skip={skip}&api-version=7.1"));
+                if (list["value"] is not JsonArray values)
+                    throw new AdoException("ADO did not return a completed pull request list.");
+                if (values.Count > top)
+                    throw new AdoException("ADO returned more completed pull requests than requested.");
+                var previous = seen.Count;
+                var now = _time.GetUtcNow();
+                foreach (var pr in values.OfType<JsonNode>())
+                {
+                    if (I(pr["pullRequestId"]) is not int id) continue;
+                    seen.Add(id);
+                    if (CompletedAt(pr) is not { } closed || !InWindow(closed, since, now)) continue;
+                    var createdBy = pr["createdBy"];
+                    var mine = S(createdBy?["id"]).Equals(meId, StringComparison.OrdinalIgnoreCase);
+                    var repoId = S(pr["repository"]?["id"]);
+                    var key = $"{repoId}:{id}";
+                    var closedBy = S(pr["closedBy"]?["displayName"]);
+                    completed.Add(new(key, id, S(pr["title"]), $"{repo.WebUrl}/pullrequest/{id}", repo.Org, repo.Project,
+                        S(pr["repository"]?["name"]), repoId, new Person(S(createdBy?["displayName"]), S(createdBy?["uniqueName"]), S(createdBy?["id"])),
+                        mine, hidden.Contains(key), closed, closedBy.Length == 0 ? null : closedBy));
+                }
+                if (values.Count > 0 && (skip > 0 || values.Count == top) && seen.Count == previous)
+                    throw new AdoException("ADO did not advance completed pull request pagination.");
+                if (values.Count < top) return;
+                skip = checked(skip + values.Count);
+                if (skip == limit)
+                {
+                    // ADO does not guarantee closed-date order or report a total for this query.
+                    warnings.Add(FormattableString.Invariant($"{repo.Repo}: Checked {limit} completions in this repository; some PRs may be missing."));
+                    return;
+                }
             }
         }
-        catch (Exception ex) { warnings.Add($"{repo.Repo}: Completed history unavailable: {ex.Message}"); }
+        catch (Exception ex)
+        {
+            var status = skip == 0 ? "unavailable" : "incomplete";
+            warnings.Add($"{repo.Repo}: Completed history {status}: {ex.Message}");
+        }
     }
 
     // Detail and re-check results apply the same current repository scope as the history list.

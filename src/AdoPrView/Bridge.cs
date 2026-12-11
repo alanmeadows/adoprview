@@ -206,7 +206,8 @@ public sealed class Bridge(PrService prs, SettingsStore store, Func<string, Task
             case "discoverRepos":
                 return await prs.DiscoverReposAsync();
             case "saveSettings":
-                var incoming = p["settings"]!.Deserialize<AppSettings>(Json)!;
+                var form = p["settings"]!.AsObject();
+                var incoming = form.Deserialize<AppSettings>(Json)!;
                 store.Update(s =>
                 {
                     if (p["settings"]!.AsObject().Any(field => field.Key.Equals("fixBackend", StringComparison.OrdinalIgnoreCase)))
@@ -218,6 +219,8 @@ public sealed class Bridge(PrService prs, SettingsStore store, Func<string, Task
                     s.Whitelist = incoming.Whitelist.Select(w => w.Trim()).Where(w => w.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                     s.RefreshSeconds = Math.Clamp(incoming.RefreshSeconds, 30, 3600);
                     s.MergeCheckMinutes = Math.Clamp(incoming.MergeCheckMinutes, 1, 240);
+                    if (form.Any(field => field.Key.Equals("completedHistoryLimit", StringComparison.OrdinalIgnoreCase)))
+                        s.CompletedHistoryLimit = incoming.CompletedHistoryLimit;
                     s.Notifications = incoming.Notifications;
                     s.IgnoreDrafts = incoming.IgnoreDrafts;
                     if (p["settings"]!.AsObject().Any(field => field.Key.Equals("sound", StringComparison.OrdinalIgnoreCase)))

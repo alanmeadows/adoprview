@@ -756,23 +756,85 @@ static class MergeChecksTests
                 "Active cap did not warn: " + string.Join("|", f.Service.Current.RepoErrors));
         });
 
-        await test("completed history: a capped raw page warns and stays apart from active PRs", async () =>
+        await test("completed history: default checks at most 100 per repository before filtering and warns only on a full page", async () =>
         {
             using var f = new Fixture();
             var active = f.Add();
-            f.CompletedNoise = PrService.CompletedTop;
+            f.CompletedNoise = 100;
             await f.Service.RefreshAsync();
             var s = f.Service.Current;
-            Check(s.Completed.Count == PrService.CompletedTop && s.CompletedWarnings.SequenceEqual(new[] { "repo-one: Checked 100 completions in this repository; some PRs may be missing." }),
-                "Capped history did not warn: " + string.Join("|", s.CompletedWarnings));
-            var q = f.CompletedQueries.Single();
-            Check(q.Contains("searchCriteria.queryTimeRangeType=closed") && q.Contains("searchCriteria.minTime=2026-10-25T00:00:00Z") && q.Contains("$top=100"),
-                "Wrong completed-history query: " + q);
+            Check(s.Completed.Count == 100 && s.CompletedWarnings.SequenceEqual(
+                ["repo-one: Checked 100 completions in this repository; some PRs may be missing."]),
+                "Default cap did not report possible truncation: " + string.Join("|", s.CompletedWarnings));
+            Check(f.CompletedQueries.Single().Contains("&$top=100&$skip=0&"), "Default cap requested more than one bounded page");
             Check(s.Prs.Single().Key == active.Key && s.Error is null && s.RepoErrors.Count == 0, "History cap affected active refresh");
-            f.CompletedNoise = PrService.CompletedTop - 1;
+
+            f.CompletedNoise = 99;
             await f.Service.RefreshAsync();
-            Check(f.Service.Current.CompletedWarnings.Count == 0, "Uncapped page warned");
+            Check(f.Service.Current.Completed.Count == 99 && f.Service.Current.CompletedWarnings.Count == 0, "A short page did not report an exact result");
         });
+
+        await test("completed history: a larger cap requests only the remaining rows independently per repository", async () =>
+        {
+            using var f = new Fixture();
+            var first = f.Add();
+            var second = f.Add(repo: "repo-two");
+            f.Store.Current.CompletedHistoryLimit = PrService.CompletedPageSize + 7;
+            f.CompletedNoise = PrService.CompletedPageSize + 9;
+            await f.Service.RefreshAsync();
+            var s = f.Service.Current;
+            Check(f.CompletedQueries.Count == 4 &&
+                f.CompletedQueries.Count(q => q.Contains($"&$top={PrService.CompletedPageSize}&$skip=0&")) == 2 &&
+                f.CompletedQueries.Count(q => q.Contains($"&$top=7&$skip={PrService.CompletedPageSize}&")) == 2,
+                "History did not request the remaining budget per repository: " + string.Join("|", f.CompletedQueries));
+            Check(s.Completed.GroupBy(c => c.Repo).Select(group => group.Count()).SequenceEqual([1007, 1007]) &&
+                s.CompletedWarnings.SequenceEqual(new[] { first.Repo, second.Repo }.Select(r =>
+                    $"{r}: Checked 1007 completions in this repository; some PRs may be missing.")),
+                "Bounded history did not stop and warn at the configured cap for both repositories");
+        });
+
+        foreach (var extra in new[] { 0, 7 })
+            await test($"completed history: unlimited mode counts a full page followed by {extra} more results without truncation", async () =>
+            {
+                using var f = new Fixture();
+                var active = f.Add();
+                var old = f.Add(id: 2);
+                old.Status = "completed";
+                old.Closed = "2026-10-20T00:00:00Z";
+                f.Store.Current.CompletedHistoryLimit = 0;
+                f.CompletedNoise = PrService.CompletedPageSize + extra - 1;
+                await f.Service.RefreshAsync();
+                var s = f.Service.Current;
+                Check(s.Completed.Count == f.CompletedNoise && s.CompletedWarnings.Count == 0,
+                    "History was truncated or warned on a successful paginated read");
+                Check(f.CompletedQueries.Count == 2 &&
+                    f.CompletedQueries.All(q => q.Contains("searchCriteria.queryTimeRangeType=closed") &&
+                        q.Contains("searchCriteria.minTime=2026-10-25T00:00:00Z")) &&
+                    f.CompletedQueries[1].Contains($"$skip={PrService.CompletedPageSize}"),
+                    "History did not advance by the unfiltered page size: " + string.Join("|", f.CompletedQueries));
+                Check(s.Prs.Single().Key == active.Key && s.Error is null && s.RepoErrors.Count == 0, "History affected active refresh");
+            });
+
+        foreach (var (body, status, reason) in new[] {
+            ("""{"message":"list denied"}""", HttpStatusCode.Forbidden, "list denied"),
+            ("""{"value":[{"pullRequestId":9000}]}""", HttpStatusCode.OK, "did not advance")
+        })
+            await test($"completed history: a follow-up page reporting '{reason}' keeps the first page and warns", async () =>
+            {
+                using var f = new Fixture();
+                var active = f.Add();
+                f.CompletedNoise = PrService.CompletedPageSize;
+                f.Store.Current.CompletedHistoryLimit = 0;
+                f.CompletedResponse = (body, status);
+                f.CompletedResponseStart = PrService.CompletedPageSize;
+                await f.Service.RefreshAsync();
+                var s = f.Service.Current;
+                Check(f.CompletedQueries.Count == 2 && s.Completed.Count == PrService.CompletedPageSize &&
+                    s.CompletedWarnings.Single().StartsWith("repo-one: Completed history incomplete") &&
+                    s.CompletedWarnings.Single().Contains(reason),
+                    "History lost its first page, did not stop, or did not warn");
+                Check(s.Prs.Single().Key == active.Key && s.Error is null && s.RepoErrors.Count == 0, "History affected active refresh");
+            });
 
         await test("completed history: in-window completions by any author sort by closed date; abandoned and old never appear", async () =>
         {
@@ -1007,6 +1069,7 @@ static class MergeChecksTests
         public int CompletedNoise;
         public bool FailEnrichment;
         public (string Body, HttpStatusCode Status)? CompletedResponse;
+        public int CompletedResponseStart;
         public readonly List<string> CompletedQueries = [];
         public Action<PullRequest, int>? BeforePrRead;
         public Action? BeforeCompletedList;
@@ -1072,10 +1135,13 @@ static class MergeChecksTests
                 {
                     CompletedQueries.Add(Uri.UnescapeDataString(uri.Query));
                     BeforeCompletedList?.Invoke();
-                    if (CompletedResponse is { } r) return Response(r.Body, r.Status);
-                    // Other authors' completions fill the raw page so the cap can be reached.
+                    var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
+                    var skip = int.TryParse(query["$skip"], out var offset) ? offset : 0;
+                    var top = int.TryParse(query["$top"], out var limit) ? limit : int.MaxValue;
+                    if (skip >= CompletedResponseStart && CompletedResponse is { } r) return Response(r.Body, r.Status);
                     var noise = Enumerable.Range(9000, CompletedNoise).Select(n => { var x = new PullRequest(repo, n) { Status = "completed", Author = "stranger", Closed = "2026-10-31T00:00:00Z" }; return x.Json(); });
-                    result = new JsonObject { ["value"] = new JsonArray(_prs.Where(p => p.Repo == repo && p.Status != "active").Select(p => p.Json()).Concat(noise).ToArray()) };
+                    var completed = _prs.Where(p => p.Repo == repo && p.Status != "active").Select(p => p.Json()).Concat(noise);
+                    result = new JsonObject { ["value"] = new JsonArray(completed.Skip(skip).Take(top).ToArray()) };
                 }
                 else if (tail.Length == 2)
                 {

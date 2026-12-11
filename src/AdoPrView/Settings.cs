@@ -76,6 +76,15 @@ public sealed class AppSettings
     public List<string> Hidden { get; set; } = new();   // "{repoId}:{prId}"
     public int RefreshSeconds { get; set; } = 120;
     public int MergeCheckMinutes { get; set; } = 10;
+    internal const int DefaultCompletedHistoryLimit = 100;
+    int _completedHistoryLimit = DefaultCompletedHistoryLimit;
+    [JsonNumberHandling(JsonNumberHandling.Strict)]
+    public int CompletedHistoryLimit
+    {
+        get => _completedHistoryLimit;
+        set => _completedHistoryLimit = value >= 0 ? value
+            : throw new JsonException("Completed PRs per repository must be a non-negative whole number (0 for unlimited).");
+    }
     public bool Notifications { get; set; } = true;
     public bool Sound { get; set; } = true;
     public bool IgnoreDrafts { get; set; }
