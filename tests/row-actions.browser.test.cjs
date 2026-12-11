@@ -1177,7 +1177,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await t.test('AC1: search, repository, scope, lane, hidden and collapsed targets retain one accessible card', async () => {
           for (const [scene, mutation] of [
             ['search', "const e=document.querySelector('#search');e.value='Different repository';e.dispatchEvent(new Event('input',{bubbles:true}));"],
-            ['repository', "const e=document.querySelector('#repoFilter');e.value='sample-api';e.dispatchEvent(new Event('change',{bubbles:true}));"],
+            ['repository', "const e=document.querySelector('#repoFilter');e.value='contoso/sample/sample-api';e.dispatchEvent(new Event('change',{bubbles:true}));"],
             ['scope', `S.snap.prs.find(p=>p.key==='${key}').isMine=false;document.querySelector('[data-scope="watched"]').click();`],
             ['lane', "document.querySelector('[data-lane=\"completed\"]').click();"],
             ['hidden', `S.settings.hidden.push('${key}');S.expanded.delete('${key}');render();`],
@@ -1944,7 +1944,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
 
     await t.test('filters, updated order and expanded-row commands use displayed identity, never an index', async () => {
       await reset();
-      await evaluate(`S.snap.prs.reverse();render();S.repo='sample-service';render();`);
+      await evaluate(`S.snap.prs.reverse();render();S.repo='contoso/sample/sample-service';render();`);
       const key = 'sample-service-id:105';
       await click(await point(key, '.row .title'));
       for (const [selector, method] of [
@@ -2557,7 +2557,8 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       const chip = () => evaluate(`document.querySelector('[data-lane="completed"] .n').textContent`);
       const before = Number.parseInt(await chip(), 10);
       await evaluate(`window.selLog=document.querySelector('#rows [data-key="${key}"] pre.log[data-log]');
-        setSnapshot({...S.snap,revision:(S.snap.revision||0)+1,completedWarnings:['Synthetic history warning'],
+        setSnapshot({...S.snap,revision:(S.snap.revision||0)+1,
+          completedWarnings:[{org:'o',project:'p',repo:S.snap.prs[0].repo,message:'Synthetic history warning'}],
           completed:[{key:'history-only:1',id:1,title:'History only',url:'https://example.invalid/1',org:'o',project:'p',repo:S.snap.prs[0].repo,
             repoId:'r',author:'a',isMine:true,isHidden:false,closed:new Date().toISOString(),closedBy:null},...(S.snap.completed||[])]});
         updateCopilotRun({...S.runs.get('sel-new'),output:S.runs.get('sel-new').output+'live\\n',outputOffset:S.runs.get('sel-new').outputOffset+5,revision:4});`);
@@ -2722,7 +2723,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       const rows = await evaluate(`[...document.querySelectorAll('#rows > .pr')].map(r=>[r.dataset.key,r.hasAttribute('data-completed'),[...r.querySelectorAll('[data-act]')].map(e=>e.dataset.act).join()])`);
       assert.deepEqual(rows.map(r => r[0]), [key, 'sample-api-id:96', 'sample-operator-id:94']);
       assert.ok(rows.every(r => r[1] && r[2] === 'open'), JSON.stringify(rows));
-      assert.match(await evaluate(`document.querySelector('#rows').textContent`), /sample-service: Checked 100 completions in this repository; some PRs may be missing\./);
+      assert.match(await evaluate(`document.querySelector('#rows').textContent`), /sample-service \(contoso\/Sample\): Checked 100 completions in this repository; some PRs may be missing\./);
       assert.equal(await evaluate(`document.querySelector('#runShelf').hidden || !document.querySelector('#runShelf').textContent.trim()`), true);
       await evaluate(`document.querySelector('[data-key="sample-api-id:96"] [data-act="open"]').focus()`);
       await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
@@ -2732,7 +2733,11 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         const shot = await send('Page.captureScreenshot', { format: 'png' });
         await writeFile(path.join(process.env.ADOPRVIEW_LAYOUT_SCREENSHOTS, 'completed-lane-1600.png'), Buffer.from(shot.data, 'base64'));
       }
-      await evaluate(`document.activeElement?.blur();S.lane=null;render()`);
+      await evaluate(`document.activeElement?.blur();const e=document.querySelector('#repoFilter');
+        e.value='contoso/sample/sample-api';e.dispatchEvent(new Event('change',{bubbles:true}));`);
+      assert.equal(await chip(), '1', 'A fully loaded repository has an exact count despite another repo being capped');
+      assert.equal(await evaluate(`!!document.querySelector('#rows .completed-note')`), false);
+      await evaluate(`S.repo='';S.lane=null;render()`);
     });
     await t.test('compact table columns align and needed +1 expands without overlapping other row targets', async () => {
       for (const width of [1000, 1280, 1600]) {

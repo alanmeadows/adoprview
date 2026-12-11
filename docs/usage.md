@@ -143,9 +143,10 @@ each lane. Click a counter to filter by it.
   each refresh to 100 completions per repository by default, before view
   filters. Set it to another whole number or to **0** to read every page in
   the last 7 days. Azure DevOps does not guarantee newest-first retrieval
-  when the limit is reached. If some history may be missing, the count shows
-  the loaded matches with a `+` and the view explains why. Active PRs are
-  unaffected. Completed rows have only
+  when the limit is reached. If history may be missing for the selected
+  repository, the count shows the loaded matches with a `+` and the view
+  explains why. **All repositories** shows warnings from every repository.
+  Active PRs are unaffected. Completed rows have only
   **Open** (and **Hide** from the row menu, undone with Ctrl+Z). A PR that ADO
   reports completed during a refresh moves there once; abandoned PRs never
   appear. A running Fix for that PR keeps its output and **Cancel run** below

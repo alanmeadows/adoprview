@@ -1538,7 +1538,7 @@ test('active run panel stays with its own row across lanes, search, repo, scope 
   const views = [
     () => { hooks.S.lane = 'needsHuman'; }, () => { hooks.S.lane = 'blocked'; }, () => { hooks.S.lane = 'waiting'; },
     () => { hooks.S.lane = 'completed'; }, () => { hooks.S.lane = null; hooks.S.q = 'no-such-pr'; },
-    () => { hooks.S.q = ''; hooks.S.repo = 'sample-api'; }, () => { hooks.S.repo = ''; hooks.S.scope = 'watched'; },
+    () => { hooks.S.q = ''; hooks.S.repo = 'contoso/sample/sample-api'; }, () => { hooks.S.repo = ''; hooks.S.scope = 'watched'; },
     () => { hooks.S.scope = 'all'; },
   ];
   for (const apply of views) {
@@ -1812,12 +1812,14 @@ test('Completed history setting renders the legacy default, preserves zero and r
 
 test('Completed lane is opt-in read-only history: counts, warnings, filters, Open/Hide/Undo and no active actions', async () => {
   const { hooks, pr, window, elements } = setup();
-  const done = { key: 'other:96', id: 96, repo: 'history-only', title: 'Merged change', isMine: true,
+  const done = { key: 'other:96', id: 96, org: pr.org, project: pr.project, repo: 'history-only', title: 'Merged change', isMine: true,
     url: 'https://dev.azure.com/contoso/Sample/_git/history-only/pullrequest/96', closed: '2026-01-02T00:00:00Z', closedBy: null };
   const friend = { ...done, key: 'other:94', id: 94, title: 'Friend change', isMine: false, author: { name: 'Riley' } };
   const lanes = () => elements.get('#laneCounters').innerHTML;
   const chip = lane => lanes().match(new RegExp(`data-lane="${lane}"[^>]*>\\s*<span class="bar"></span><span class="n">(\\d+\\+?)</span>`))[1];
-  hooks.setSnapshot({ ...hooks.S.snap, completed: [], completedWarnings: ['sample-service: Checked 100 completions in this repository; some PRs may be missing.'] });
+  hooks.setSnapshot({ ...hooks.S.snap, completed: [], completedWarnings: [
+    { org: pr.org, project: pr.project, repo: pr.repo, message: 'Checked 100 completions in this repository; some PRs may be missing.' },
+  ] });
   hooks.renderHeader();
   assert.equal(chip('completed'), '0+');
   assert.equal(hooks.baseVisible().length, 1, 'All/totals remain active-only');
@@ -1826,20 +1828,22 @@ test('Completed lane is opt-in read-only history: counts, warnings, filters, Ope
   assert.equal(elements.get('#empty').hidden, false);
   assert.match(elements.get('#empty').innerHTML, /No loaded completed PRs match the current filters\. History may be incomplete\./);
 
-  hooks.setSnapshot({ ...hooks.S.snap, completed: [done, friend], completedWarnings: ['history-only: Completed history incomplete: synthetic failure'] });
+  hooks.setSnapshot({ ...hooks.S.snap, completed: [done, friend], completedWarnings: [
+    { org: done.org, project: done.project, repo: done.repo, message: 'Completed history incomplete: synthetic failure' },
+  ] });
   assert.equal(chip('completed'), '2+');
   assert.match(elements.get('#rows').innerHTML, /Completed history incomplete: synthetic failure/);
   hooks.setSnapshot({ ...hooks.S.snap, completedWarnings: [] });
   hooks.renderHeader();
   assert.equal(chip('completed'), '2', 'History-only snapshot change updates the chip');
-  assert.match(elements.get('#repoFilter').innerHTML, /<option >history-only<\/option>/);
+  assert.match(elements.get('#repoFilter').innerHTML, /<option value="contoso\/sample\/history-only">history-only<\/option>/);
   const rows = elements.get('#rows').innerHTML;
   assert.match(rows, /data-key="other:96" data-completed/);
   assert.doesNotMatch(rows, /data-key="repo:123"/);
   assert.deepEqual([...rows.matchAll(/data-act="([^"]+)"/g)].map(m => m[1]), ['open', 'open'], 'Only Open; no toggle or launchers');
   hooks.S.scope = 'mine'; hooks.renderHeader(); assert.equal(chip('completed'), '1');
   hooks.S.scope = 'all'; hooks.S.q = 'friend'; hooks.renderHeader(); assert.equal(chip('completed'), '1');
-  hooks.S.q = ''; hooks.S.repo = 'sample-service'; hooks.renderHeader(); assert.equal(chip('completed'), '0');
+  hooks.S.q = ''; hooks.S.repo = 'contoso/sample/sample-service'; hooks.renderHeader(); assert.equal(chip('completed'), '0');
   hooks.S.repo = null;
 
   const calls = [];
@@ -1863,4 +1867,61 @@ test('Completed lane is opt-in read-only history: counts, warnings, filters, Ope
   assert.equal(pr.lane, 'needsHuman');
   await hooks.onAction('cancelRun', { dataset: { runId: 'owned-run' } }, done.key);
   assert.deepEqual(calls.at(-1), ['cancelCopilot', { key: done.key, runId: 'owned-run' }], 'Cancel of an owned run still reaches the host');
+});
+
+test('Completed history scopes partial counts, banners and empty copy to the selected repository identity', () => {
+  const { hooks, pr, elements } = setup();
+  const capped = { org: pr.org, project: 'Another project', repo: pr.repo, message: 'Synthetic cap' };
+  const failed = { org: 'other-org', project: pr.project, repo: pr.repo, message: 'Synthetic failure' };
+  const done = { ...pr, key: 'complete:96', id: 96, title: 'Complete repo change', closed: '2026-01-02T00:00:00Z' };
+  const partial = { ...done, key: 'capped:97', id: 97, title: 'Capped repo change', project: capped.project };
+  hooks.S.settings.repos = [pr, capped, failed];
+  hooks.S.lane = 'completed';
+  hooks.setSnapshot({ ...hooks.S.snap, prs: [pr, { ...pr, key: 'capped:123', project: capped.project }],
+    completed: [done, partial], completedWarnings: [capped, failed] });
+
+  const count = () => elements.get('#laneCounters').innerHTML.match(/data-lane="completed"[^>]*>[\s\S]*?<span class="n">([^<]+)</)[1];
+  const rows = () => elements.get('#rows').innerHTML;
+  const empty = () => elements.get('#empty').innerHTML;
+  const options = () => elements.get('#repoFilter').innerHTML;
+  const select = repo => { hooks.S.repo = repo; hooks.renderHeader(); hooks.renderRows(); };
+  assert.match(options(), /sample-service \(contoso\/Sample\)/);
+  assert.match(options(), /sample-service \(contoso\/Another project\)/);
+  assert.match(options(), /sample-service \(other-org\/Sample\)/, 'A warning-only repository is selectable');
+  assert.equal(count(), '2+');
+  assert.match(rows(), /Synthetic cap/);
+  assert.match(rows(), /Synthetic failure/);
+
+  select('contoso/sample/sample-service');
+  assert.equal(count(), '1');
+  assert.equal(hooks.baseVisible().map(p => p.key).join(), pr.key);
+  assert.match(rows(), /Complete repo change/);
+  assert.doesNotMatch(rows(), /Capped repo change|completed-note/);
+  hooks.S.q = 'not loaded';
+  hooks.renderHeader(); hooks.renderRows();
+  assert.equal(count(), '0');
+  assert.match(empty(), /No completed PRs from the last 7 days/);
+  assert.doesNotMatch(empty(), /History may be incomplete/);
+  hooks.S.q = '';
+
+  select('contoso/another project/sample-service');
+  assert.equal(count(), '1+');
+  assert.match(rows(), /Synthetic cap/);
+  assert.doesNotMatch(rows(), /Synthetic failure|Complete repo change/);
+  select('other-org/sample/sample-service');
+  assert.equal(count(), '0+');
+  assert.match(rows(), /Synthetic failure/);
+  assert.doesNotMatch(rows(), /Synthetic cap/);
+  assert.match(empty(), /History may be incomplete/);
+
+  hooks.S.settings.ignoreDrafts = true;
+  hooks.S.scope = 'drafts';
+  hooks.renderHeader(); hooks.renderRows();
+  assert.equal(count(), '0');
+  assert.doesNotMatch(empty(), /History may be incomplete/);
+  hooks.S.scope = 'all';
+  hooks.setSnapshot({ ...hooks.S.snap, completedWarnings: [capped] });
+  assert.match(options(), /value="other-org\/sample\/sample-service" selected/);
+  assert.equal(count(), '0');
+  assert.doesNotMatch(rows(), /completed-note/);
 });

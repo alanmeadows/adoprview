@@ -844,7 +844,7 @@ static class MergeChecksTests
             await f.Service.RefreshAsync();
             var s = f.Service.Current;
             Check(s.Completed.Count == 100 && s.CompletedWarnings.SequenceEqual(
-                ["repo-one: Checked 100 completions in this repository; some PRs may be missing."]),
+                [new("offline", "project", active.Repo, "Checked 100 completions in this repository; some PRs may be missing.")]),
                 "Default cap did not report possible truncation: " + string.Join("|", s.CompletedWarnings));
             Check(f.CompletedQueries.Single().Contains("&$top=100&$skip=0&"), "Default cap requested more than one bounded page");
             Check(s.Prs.Single().Key == active.Key && s.Error is null && s.RepoErrors.Count == 0, "History cap affected active refresh");
@@ -869,7 +869,7 @@ static class MergeChecksTests
                 "History did not request the remaining budget per repository: " + string.Join("|", f.CompletedQueries));
             Check(s.Completed.GroupBy(c => c.Repo).Select(group => group.Count()).SequenceEqual([1007, 1007]) &&
                 s.CompletedWarnings.SequenceEqual(new[] { first.Repo, second.Repo }.Select(r =>
-                    $"{r}: Checked 1007 completions in this repository; some PRs may be missing.")),
+                    new CompletedHistoryWarning("offline", "project", r, "Checked 1007 completions in this repository; some PRs may be missing."))),
                 "Bounded history did not stop and warn at the configured cap for both repositories");
         });
 
@@ -909,9 +909,10 @@ static class MergeChecksTests
                 f.CompletedResponseStart = PrService.CompletedPageSize;
                 await f.Service.RefreshAsync();
                 var s = f.Service.Current;
+                var warning = s.CompletedWarnings.Single();
                 Check(f.CompletedQueries.Count == 2 && s.Completed.Count == PrService.CompletedPageSize &&
-                    s.CompletedWarnings.Single().StartsWith("repo-one: Completed history incomplete") &&
-                    s.CompletedWarnings.Single().Contains(reason),
+                    warning is { Org: "offline", Project: "project", Repo: "repo-one" } &&
+                    warning.Message.StartsWith("Completed history incomplete:") && warning.Message.Contains(reason),
                     "History lost its first page, did not stop, or did not warn");
                 Check(s.Prs.Single().Key == active.Key && s.Error is null && s.RepoErrors.Count == 0, "History affected active refresh");
             });
@@ -974,7 +975,9 @@ static class MergeChecksTests
                 await f.Service.RefreshAsync();
                 var s = f.Service.Current;
                 Check(s.Error is null && s.RepoErrors.Count == 0 && s.Prs.Single().Key == p.Key && s.Prs[0].Error is null, "History failure harmed active results");
-                Check(s.Completed.Count == 0 && s.CompletedWarnings.Single().StartsWith("repo-one: Completed history unavailable"), "History failure was hidden as an empty success");
+                var warning = s.CompletedWarnings.Single();
+                Check(s.Completed.Count == 0 && warning is { Org: "offline", Project: "project", Repo: "repo-one" } &&
+                    warning.Message.StartsWith("Completed history unavailable:"), "History failure was hidden as an empty success or missing repository identity");
             });
 
         await test("completed history: dated terminal detail wins even when active-only enrichment fails or the PR is an ignored draft", async () =>

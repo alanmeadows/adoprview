@@ -253,6 +253,7 @@ const findShown = (key) => findPr(key) || (S.snap.completed || []).find((c) => c
 
 // --------------------------------------------------------------- filtering
 function hiddenSet() { return new Set((S.settings?.hidden || []).map((h) => h.toLowerCase())); }
+function matchesRepo(r) { return !S.repo || repoKey(r) === S.repo; }
 
 function ignoredDraft(p) {
   const fresh = S.pendingSnapshot?.prs.find(pr => pr.key === p.key) || p;
@@ -269,7 +270,7 @@ function baseVisible(snapshot = S.snap) {
     if (S.scope === 'drafts' ? !draftIgnored : draftIgnored) return false;
     if (S.scope === 'mine' && !p.isMine) return false;
     if (S.scope === 'watched' && !p.isMine && !p.isWatched) return false;
-    if (S.repo && p.repo !== S.repo) return false;
+    if (!matchesRepo(p)) return false;
     if (q) {
       const hay = `${p.id} !${p.id} ${p.title} ${p.sourceBranch} ${p.repo} ${p.author?.name} ${p.author?.uniqueName}`.toLowerCase();
       if (!q.split(/\s+/).every((t) => hay.includes(t))) return false;
@@ -286,14 +287,14 @@ function completedVisible() {
     if (hidden.has(c.key.toLowerCase())) return false;
     if (S.scope === 'mine' && !c.isMine) return false;
     if (S.scope === 'watched' && !c.isMine && !c.isWatched) return false;
-    if (S.repo && c.repo !== S.repo) return false;
+    if (!matchesRepo(c)) return false;
     const hay = `${c.id} !${c.id} ${c.title} ${c.repo} ${c.author?.name} ${c.author?.uniqueName}`.toLowerCase();
     return !q || q.split(/\s+/).every((t) => hay.includes(t));
   });
 }
 
-function completedCountMayBeIncomplete() {
-  return S.scope !== 'drafts' && !!S.snap.completedWarnings?.length;
+function completedWarningsForSelection() {
+  return (S.snap.completedWarnings || []).filter(matchesRepo);
 }
 
 // --------------------------------------------------------------- rendering
@@ -374,14 +375,27 @@ function renderHeader() {
   document.querySelectorAll('#scope button').forEach(b => b.classList.toggle('on', b.dataset.scope === S.scope));
   $('#laneCounters').innerHTML = Object.entries(LANES).map(([k, m]) => {
     const n = k === 'completed' ? completedVisible().length : vis.filter((p) => !ignoredDraft(p) && p.lane === k).length;
-    const partial = k === 'completed' && completedCountMayBeIncomplete();
+    const partial = k === 'completed' && S.scope !== 'drafts' && completedWarningsForSelection().length > 0;
     return `<button class="lane-btn ${S.lane === k ? 'on' : ''} ${n || partial ? '' : 'zero'} ${n && (k === 'needsHuman' || k === 'blocked') ? 'pulse' : ''}" data-lane="${k}" style="--c:${m.c}"${partial ? ' title="Loaded matches; some completed history may be missing."' : ''}>
       <span class="bar"></span><span class="n">${n}${partial ? '+' : ''}</span><span class="l"><b>${m.label}</b><span>${m.short}</span></span></button>`;
   }).join('');
 
-  const repos = [...new Set([...S.snap.prs, ...(S.snap.completed || [])].map((p) => p.repo))].sort();
+  const repos = new Map([...S.snap.prs, ...(S.snap.completed || []), ...(S.snap.completedWarnings || [])].map(r => [repoKey(r), r]));
+  // Keep the selection visible when its last row or warning disappears.
+  const selected = S.repo && S.settings?.repos?.find(r => repoKey(r) === S.repo);
+  if (selected && !repos.has(S.repo)) repos.set(S.repo, selected);
+  const names = new Map();
+  for (const { repo } of repos.values()) {
+    const name = repo.toLowerCase();
+    names.set(name, (names.get(name) || 0) + 1);
+  }
   const sel = $('#repoFilter');
-  const opts = `<option value="">All repositories</option>` + repos.map((r) => `<option ${r === S.repo ? 'selected' : ''}>${esc(r)}</option>`).join('');
+  const opts = '<option value="">All repositories</option>' + [...repos]
+    .sort(([a, r], [b, s]) => r.repo.localeCompare(s.repo) || a.localeCompare(b))
+    .map(([key, r]) => {
+      const label = names.get(r.repo.toLowerCase()) > 1 ? `${r.repo} (${r.org}/${r.project})` : r.repo;
+      return `<option value="${esc(key)}"${key === S.repo ? ' selected' : ''}>${esc(label)}</option>`;
+    }).join('');
   if (sel.dataset.sig !== opts) { sel.innerHTML = opts; sel.dataset.sig = opts; }
   const botHead = $('#botHead');
   if (botHead && botHead.textContent !== botName()) botHead.textContent = botName();
@@ -394,7 +408,7 @@ function renderHeader() {
 function renderStatus() {
   const s = S.pendingSnapshot || S.snap;
   const vis = baseVisible();
-  const repoCount = new Set(vis.map((p) => p.repo)).size;
+  const repoCount = new Set(vis.map(repoKey)).size;
   const hiddenCount = hiddenSet().size;
   const parts = [];
   parts.push(`<span><span class="dot ${s.refreshing ? 'busy' : ''}"></span>${s.refreshing ? 'Refreshing…' : s.lastRefresh ? 'Updated ' + ago2(s.lastRefresh) : 'Loading…'}</span>`);
@@ -527,7 +541,8 @@ function renderRowsContent(whenIdle = false) {
 function renderCompletedRows() {
   const rows = $('#rows'), empty = $('#empty');
   const shown = completedVisible();
-  const notes = (S.snap.completedWarnings || []).map(w => `<div class="completed-note" role="status">⚠ ${esc(w)}</div>`).join('');
+  const warnings = completedWarningsForSelection();
+  const notes = warnings.map(w => `<div class="completed-note" role="status">⚠ ${esc(`${w.repo} (${w.org}/${w.project}): ${w.message}`)}</div>`).join('');
   rows.innerHTML = notes + shown.map(c => `<div class="pr completed" data-key="${esc(c.key)}" data-completed style="--c:var(--ready)">
     <div class="id-cue" aria-hidden="true"><span><b>!${c.id} · </b><i>${esc(c.repo)}</i></span></div>
     <div class="row">
@@ -541,7 +556,7 @@ function renderCompletedRows() {
     </div>
   </div>`).join('');
   empty.hidden = !!shown.length;
-  if (!shown.length) empty.innerHTML = `<div class="big">✨</div><h2>Nothing here</h2><div>${completedCountMayBeIncomplete()
+  if (!shown.length) empty.innerHTML = `<div class="big">✨</div><h2>Nothing here</h2><div>${S.scope !== 'drafts' && warnings.length
     ? 'No loaded completed PRs match the current filters. History may be incomplete.'
     : 'No completed PRs from the last 7 days match the current filters.'}</div>`;
   syncIdCues();
