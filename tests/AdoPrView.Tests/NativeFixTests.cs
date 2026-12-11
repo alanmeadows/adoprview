@@ -627,8 +627,11 @@ internal static class NativeFixTests
                 await using var service = new CopilotRunService(stateDirectory: directory);
                 await service.RecoverAsync();
                 await Until(() => service.Get(auth.RunId)!.Status == "failed");
-                Check(service.Get(spec.RunId) is { Status: "cancelled", MayBeRunning: false },
-                    "A durable exact-run cancellation was lost while no dashboard was watching");
+                try { await Until(() => service.Get(spec.RunId) is { Status: "cancelled", MayBeRunning: false }); }
+                catch (OperationCanceledException ex)
+                {
+                    throw new Exception("A durable exact-run cancellation was not confirmed after reopening the dashboard.", ex);
+                }
                 Check(service.Get(auth.RunId)!.Error!.Contains("CLI's own 'copilot login'") &&
                     !service.Get(auth.RunId)!.Error!.Contains("gh auth login"), "Native Fix auth guidance used another host/account");
             }
