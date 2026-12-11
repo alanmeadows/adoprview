@@ -410,15 +410,17 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         assert.equal(await evaluate(`document.querySelector('#mergeOrderToggle').hidden`), true);
         await evaluate(`{
           const original=structuredClone(S.snap.prs[0]);
-          const member=(id,target='main',repoId='00000000-0000-0000-0000-000000000002')=>({...original,
+          const member=(id,target='trunk',repoId='00000000-0000-0000-0000-000000000002')=>({...original,
             id,key:'fixture:'+id,org:'example',project:'Demo',projectId:'00000000-0000-0000-0000-000000000001',
             repo:'Shared Name',repoId,title:'Synthetic fixture '+id,isDraft:false,isIgnoredDraft:false,isHidden:false,
             isActive:true,error:null,lane:'needsHuman',targetBranch:target,targetRef:'refs/heads/'+target,
             currentTargetCommit:'a'.repeat(40),mergeOrderSourceCommit:String(id).padStart(40,'b'),
             mergeOrderIteration:2,mergeStrategy:'',updated:'2026-01-01T00:00:00Z'});
+          S.settings={...S.settings,ignoreDrafts:false,mergeOrderAllowValidation:true};
           setSnapshot({...S.snap,orderRevision:(S.snap.orderRevision||0)+1,
+            defaultBranches:{'example/demo/shared name':'refs/heads/trunk','example/other demo/shared name':'refs/heads/main'},
             prs:[member(1),member(2),member(3,'next'),{...member(4,'main','00000000-0000-0000-0000-000000000003'),
-              project:'Other Demo',projectId:'00000000-0000-0000-0000-000000000004'},member(5)]});
+              project:'Other Demo',projectId:'00000000-0000-0000-0000-000000000004'},member(5),{...member(6),isDraft:true}]});
           window.mergeOrderRpc=window.MockHost.rpc;
           window.MockHost.rpc=(method,p)=>{
             if(method==='analyzeMergeOrder'){
@@ -433,18 +435,28 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await clickControl('[data-lane="needsHuman"]');
         await evaluate(`setSnapshot({...S.snap,prs:S.snap.prs.map(p=>p.id===5?{...p,lane:'waiting'}:p)})`);
         await clickControl('#mergeOrderToggle');
-        assert.equal(await evaluate(`document.activeElement.id`), 'mergeOrderGroup');
-        assert.deepEqual(await evaluate(`[...document.querySelector('#mergeOrderGroup').options].map(o=>o.textContent.split(' · ')[1])`),
-          ['2 eligible PRs', '1 eligible PRs', '1 eligible PRs']);
-        assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Choose one repository/);
+        assert.equal(await evaluate('window.mergeRequest == null'), true);
+        await evaluate(`{
+          const filter=document.querySelector('#repoFilter');
+          filter.value='example/demo/shared name';filter.dispatchEvent(new Event('change',{bubbles:true}));
+        }`);
+        await frame();
+        assert.match(await evaluate(`document.querySelector('#mergeOrderScope').textContent`),
+          /4 Needs Human .* 2 eligible .* trunk .* 1 target a non-default branch .* 1 skipped/);
+        assert.equal(await evaluate(`document.querySelector('[data-lane="needsHuman"] .n').textContent`), '4');
 
         const start = async () => {
-          await evaluate(`document.querySelector('#mergeOrderImage').value='sha256:'+'a'.repeat(64);
-            document.querySelector('#mergeOrderOptIn').checked=true;
-            document.querySelector('#mergeOrderOptIn').dispatchEvent(new Event('input',{bubbles:true}));`);
-          await clickControl('#mergeOrderStart');
+          await clickControl('#mergeOrderToggle');
           assert.deepEqual(await evaluate('window.mergeRequest.keys'), ['fixture:1', 'fixture:2']);
+          assert.deepEqual(await evaluate('Object.keys(window.mergeRequest).sort()'), ['keys', 'lane', 'query', 'repo', 'runId', 'scope']);
         };
+        await evaluate(`S.settings.mergeOrderAllowValidation=false`);
+        await clickControl('#mergeOrderToggle');
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Settings > Analyze merge order/);
+        assert.equal(await evaluate('window.mergeRequest == null'), true);
+        await evaluate(`S.settings.mergeOrderAllowValidation=true`);
+        const unranked = await rows();
         await start();
         const action = '[data-key="fixture:1"] .c-pr';
         const p = await elementPoint(action);
@@ -452,12 +464,12 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await evaluate(`window.beforeMergeControl=document.querySelector('${action}');window.mergeReply(['fixture:2','fixture:1']);`);
         await frame();
         assert.equal(await evaluate(`document.querySelector('${action}')===window.beforeMergeControl`), true);
-        assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+        assert.deepEqual(await rows(), unranked);
         assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Verified, waiting to update the table.*2 of 2 verified/);
         assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Merge order verified; waiting to update the table/);
         await move(10, 10); await frame();
         assert.deepEqual(await rows(), [['fixture:2', 'Merge order #1'], ['fixture:1', 'Merge order #2'],
-          ['fixture:3', ''], ['fixture:4', ''], ['fixture:5', '']]);
+          ...unranked.filter(([key]) => !['fixture:1', 'fixture:2'].includes(key))]);
         assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Showing verified merge order.*2 of 2 verified.*Deterministic fallback/);
         assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Verified merge order first/);
         await evaluate(`document.querySelector('#mergeOrderClear').focus()`);
@@ -465,51 +477,20 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
         assert.equal(await evaluate(`document.activeElement.id`), 'mergeOrderToggle');
         assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Row order stays fixed/);
-        assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
-
-        for (const id of ['mergeOrderStrategy', 'mergeOrderGroup']) {
-          await start();
-          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
-          await frame();
-          assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Verified merge order first/);
-          const deferred = id === 'mergeOrderGroup';
-          if (deferred) {
-            const held = await elementPoint(action);
-            await move(held.x, held.y);
-          }
-          await evaluate(`{
-            const select=document.getElementById('${id}');
-            select.focus();select.selectedIndex=1;select.dispatchEvent(new Event('change',{bubbles:true}));
-          }`);
-          assert.equal(await evaluate(`document.activeElement.id`), id);
-          assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Row order stays fixed/);
-          assert.deepEqual(await rows(), (deferred ? [2, 1, 3, 4, 5] : [1, 2, 3, 4, 5]).map(i => [`fixture:${i}`, '']));
-          if (deferred) {
-            await move(10, 10); await frame();
-            assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
-            await evaluate(`document.querySelector('#mergeOrderGroup').selectedIndex=0`);
-          }
-        }
+        assert.deepEqual(await rows(), unranked);
 
         await start();
         await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
         await frame();
-        const changeImage = value => evaluate(`{
-          const image=document.querySelector('#mergeOrderImage');image.value=${JSON.stringify(value)};
-          image.dispatchEvent(new Event('input',{bubbles:true}));
-        }`);
-        await changeImage(` sha256:${'a'.repeat(64)} `);
-        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
-        const imageHold = await elementPoint(action);
-        await move(imageHold.x, imageHold.y);
+        const held = await elementPoint(action);
+        await move(held.x, held.y);
         await evaluate(`window.beforeMergeControl=document.querySelector('${action}');`);
-        await changeImage('sha256:' + 'b'.repeat(64));
+        await evaluate(`S.settings.mergeOrderFallbackStrategy='noFastForward';renderHeader();`);
         assert.equal(await evaluate(`document.querySelector('${action}')===window.beforeMergeControl`), true);
-        assert.deepEqual(await rows(), [2, 1, 3, 4, 5].map(i => [`fixture:${i}`, '']));
-        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /validator image changed/);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /analysis settings changed/);
         assert.doesNotMatch(await evaluate(`document.querySelector('#statusline').textContent`), /Verified merge order first/);
         await move(10, 10); await frame();
-        assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+        assert.deepEqual(await rows(), unranked);
 
         await start();
         await evaluate(`{const search=document.querySelector('#search');search.value='fixture';search.dispatchEvent(new Event('input',{bubbles:true}));}`);
@@ -517,7 +498,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await evaluate(`window.mergeReply(['fixture:2']);`);
         await frame();
         assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
-        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /filters changed/);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /view filters/);
 
         await start();
         await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
@@ -530,8 +511,18 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         assert.equal(await evaluate(`document.querySelector('${action}')===window.beforeMergeControl &&
           document.querySelectorAll('[data-merge-rank]').length===0`), true);
         await move(10, 10); await frame();
-        assert.deepEqual((await rows()).map(p => p[0]), ['fixture:1', 'fixture:3', 'fixture:4']);
+        assert.deepEqual((await rows()).map(p => p[0]), unranked.map(p => p[0]).filter(key => key !== 'fixture:2'));
         assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /pinned revision changed/);
+        await evaluate(`{
+          setSnapshot({...S.snap,defaultBranches:{'example/demo/shared name':'refs/heads/trunk'}});
+          const filter=document.querySelector('#repoFilter');
+          filter.value='';filter.dispatchEvent(new Event('change',{bubbles:true}));
+        }`);
+        await clickControl('#mergeOrderToggle');
+        assert.deepEqual(await evaluate('window.mergeRequest.keys'), ['fixture:1']);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderScope').textContent`), /1 in other repositories/);
+        await evaluate(`window.mergeReply(['fixture:1']);`);
+        await frame();
         await clickControl('[data-lane="needsHuman"]');
         assert.equal(await evaluate(`document.querySelector('#mergeOrderToggle').hidden`), true);
       } finally {

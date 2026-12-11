@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Formats.Tar;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -22,28 +21,17 @@ internal static class MergeOrderProcess
         return Process.Start(info) ?? throw new IOException("Could not start the local merge-order process.");
     }
 
-    internal static async Task<MergeOrderCommand> RunAsync(ProcessStartInfo info, CancellationToken ct,
-        Stream? input = null, int outputLimit = 64 * 1024)
+    internal static async Task<MergeOrderCommand> RunAsync(ProcessStartInfo info, CancellationToken ct, int outputLimit = 64 * 1024)
     {
         ct.ThrowIfCancellationRequested();
         using var process = Start(info);
         using var stop = ct.Register(() => Kill(process));
         var stdout = DrainAsync(process.StandardOutput.BaseStream, outputLimit, ct);
         var stderr = DrainAsync(process.StandardError.BaseStream, 64 * 1024, ct);
-        async Task SendAsync()
-        {
-            using var pipe = process.StandardInput.BaseStream;
-            if (input is not null)
-                try { await input.CopyToAsync(pipe, ct); }
-                catch (IOException) when (!ct.IsCancellationRequested)
-                {
-                    await process.WaitForExitAsync(ct);
-                    if (process.ExitCode == 0) throw;
-                }
-        }
         try
         {
-            await Task.WhenAll(SendAsync(), stdout, stderr, process.WaitForExitAsync(ct));
+            process.StandardInput.Close();
+            await Task.WhenAll(stdout, stderr, process.WaitForExitAsync(ct));
             ct.ThrowIfCancellationRequested();
             return new(process.ExitCode, stdout.Result.Bytes, Encoding.UTF8.GetString(stderr.Result.Bytes),
                 stdout.Result.Overflow || stderr.Result.Overflow);
@@ -88,7 +76,7 @@ internal sealed record MergeOrderTrial(string? Commit, string Status);
 
 internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
 {
-    internal const int ArchiveBytes = 128 * 1024 * 1024;
+    const int MaxTreeBytes = 128 * 1024 * 1024;
     const int MaxBlobBytes = 16 * 1024 * 1024;
     const int MaxFiles = 20_000;
     static readonly UTF8Encoding Utf8 = new(false, true);
@@ -106,6 +94,21 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
             if ((attributes & FileAttributes.ReadOnly) != 0) File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
         }
         Directory.Delete(path, recursive: true);
+    }
+
+    internal static async Task DeleteOwnedDirectoryAsync(string path)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try { DeleteOwnedDirectory(path); return; }
+            catch (IOException ex) when (attempt < 12 && (ex.HResult & 0xFFFF) is 32 or 33 or 145)
+            {
+                // WSL/DrvFs can briefly retain directory handles after the Linux processes exit.
+                await Task.Delay(100);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { throw new MergeOrderCleanupException(path, ex); }
+        }
     }
 
     ProcessStartInfo Command(string[] args, string? authorization = null)
@@ -203,24 +206,36 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
         return commit.ExitCode == 0 && ObjectId.IsMatch(commit.Text) ? new(commit.Text, "merged") : new(null, "unverified");
     }
 
-    internal async Task<string[]> ExportTreeAsync(string commit, Stream destination, CancellationToken ct)
+    internal async Task<string[]> ExportTreeAsync(string commit, string destination, CancellationToken ct)
     {
         var listing = await RunAsync(["ls-tree", "-rz", "--full-tree", commit], ct, 8 * 1024 * 1024);
-        if (listing.ExitCode != 0 || listing.Overflow) throw new InvalidDataException("Tracked tree exceeds the archive inventory limit.");
+        if (listing.ExitCode != 0 || listing.Overflow) throw new InvalidDataException("Could not read the pinned tree within the validation inventory limit.");
         var files = ParseTree(listing.Output);
+        destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
+        if (Directory.Exists(destination)) throw new InvalidDataException("The disposable tracked tree already exists.");
+        Directory.CreateDirectory(destination);
+        var directories = new HashSet<string>(StringComparer.Ordinal) { destination };
+        void CreateTrackedDirectory(string path)
+        {
+            if (directories.Contains(path)) return;
+            CreateTrackedDirectory(Path.GetDirectoryName(path)!);
+            if (Directory.Exists(path))
+                throw new InvalidDataException("Tracked directories collide on the validation filesystem.");
+            Directory.CreateDirectory(path);
+            directories.Add(path);
+        }
         using var blobs = MergeOrderProcess.Start(Command(["cat-file", "--batch"]));
         using var stop = ct.Register(() => MergeOrderProcess.Kill(blobs));
         var stderr = MergeOrderProcess.DrainAsync(blobs.StandardError.BaseStream, 8192, ct);
         try
         {
-            using var tar = new TarWriter(destination, TarEntryFormat.Pax, leaveOpen: true);
             await using var source = new BufferedStream(blobs.StandardOutput.BaseStream);
             using var requests = blobs.StandardInput;
             requests.NewLine = "\n";
-            var remaining = ArchiveBytes;
+            var remaining = MaxTreeBytes;
             var header = new byte[96];
             var single = new byte[1];
-            foreach (var (path, id, executable) in files)
+            foreach (var (path, id) in files)
             {
                 await requests.WriteLineAsync(id.AsMemory(), ct);
                 await requests.FlushAsync(ct);
@@ -241,11 +256,10 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
                 await source.ReadExactlyAsync(data, ct);
                 await source.ReadExactlyAsync(single, ct);
                 if (single[0] != '\n') throw new InvalidDataException("Git returned incomplete blob data.");
-                using var stream = new MemoryStream(data, writable: false);
-                await tar.WriteEntryAsync(new PaxTarEntry(TarEntryType.RegularFile, path)
-                {
-                    DataStream = stream, Mode = (UnixFileMode)(executable ? 493 : 420),
-                }, ct);
+                var target = Path.Combine(destination, path);
+                CreateTrackedDirectory(Path.GetDirectoryName(target)!);
+                await using var file = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, true);
+                await file.WriteAsync(data, ct);
             }
             requests.Close();
             await blobs.WaitForExitAsync(ct);
@@ -261,11 +275,12 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
             !path.Split('/').SkipLast(1).Any(part => part is "vendor" or "testdata")).ToArray();
     }
 
-    internal static (string Path, string Id, bool Executable)[] ParseTree(byte[] raw)
+    internal static (string Path, string Id)[] ParseTree(byte[] raw)
     {
         var records = Utf8.GetString(raw).Split('\0', StringSplitOptions.RemoveEmptyEntries);
         if (records.Length > MaxFiles) throw new InvalidDataException("Tracked tree exceeds validation's file count limit.");
-        var result = new (string, string, bool)[records.Length];
+        var result = new (string, string)[records.Length];
+        var paths = new Dictionary<string, (string Spelling, bool Directory)>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < records.Length; i++)
         {
             var record = records[i];
@@ -275,11 +290,30 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
             var path = record[(tab + 1)..];
             if (fields.Length != 3 || fields[1] != "blob" || fields[0] is not ("100644" or "100755") || !ObjectId.IsMatch(fields[2]))
                 throw new InvalidDataException("Validation does not extract symlinks, submodules, or other non-regular tracked files.");
-            if (path.Length > 1024 || path.Any(c => char.IsControl(c) || c == '\\') ||
-                path.Split('/').Any(p => p is "" or "." or ".." || p.Equals(".git", StringComparison.OrdinalIgnoreCase)))
+            var parts = path.Split('/');
+            if (path.Length > 1024 || parts.Length > 64 || parts.Any(p => !SafePathComponent(p)))
                 throw new InvalidDataException("Validation found a tracked path that cannot be safely extracted.");
-            result[i] = (path, fields[2], fields[0] == "100755");
+            var length = 0;
+            for (var j = 0; j < parts.Length; j++)
+            {
+                length += parts[j].Length;
+                var prefix = path[..length++];
+                var directory = j < parts.Length - 1;
+                if (!paths.TryAdd(prefix, (prefix, directory)) &&
+                    (!directory || paths[prefix] != (prefix, true)))
+                    throw new InvalidDataException("Validation found case-colliding tracked paths or a file/directory collision.");
+                if (paths.Count > MaxFiles * 4) throw new InvalidDataException("Tracked tree exceeds validation's path inventory limit.");
+            }
+            result[i] = (path, fields[2]);
         }
         return result;
     }
+
+    static readonly Regex WindowsAlias = new(@"~[0-9]|^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³]) *(?:\.|$)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    static bool SafePathComponent(string part) =>
+        part.Length is > 0 and <= 255 && !part.EndsWith('.') && !part.EndsWith(' ') &&
+        !part.Equals(".git", StringComparison.OrdinalIgnoreCase) && !WindowsAlias.IsMatch(part) &&
+        !part.Any(c => char.IsControl(c) || c is '\\' or ':' or '<' or '>' or '"' or '|' or '?' or '*');
 }

@@ -1326,9 +1326,11 @@ public sealed partial class CopilotRunService : IAsyncDisposable
 
 public sealed class WslCopilotRunTransport : ICopilotRunTransport
 {
+    internal static string WslExecutable => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "wsl.exe");
+
     internal static async Task<string[]> ListDistributionsAsync()
     {
-        var info = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "wsl.exe"))
+        var info = new ProcessStartInfo(WslExecutable)
         {
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,

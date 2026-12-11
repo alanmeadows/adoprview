@@ -1,9 +1,11 @@
 using System.IO;
+using System.Net.Http;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace AdoPrView;
 
-internal sealed record MergeOrderRequest(Guid RunId, string Lane, string Scope, string Query, string Repo,
-    string[] Keys, string Strategy, string Image, bool AllowValidation);
+internal sealed record MergeOrderRequest(Guid RunId, string Lane, string Scope, string Query, string Repo, string[] Keys);
 
 internal sealed record MergeOrderGroup(string Org, Guid Project, Guid Repo, string Target);
 internal sealed record MergeOrderMember(string Key, string Source, string Target, string? Head, string? Base, int? Iteration, string? Strategy);
@@ -31,36 +33,81 @@ public sealed partial class PrService
             (request.Scope == "all" || p.IsMine || request.Scope == "watched" && p.IsWatched) &&
             (request.Repo.Length == 0 || request.Repo == RepoRef.KeyFor(p.Org, p.Project, p.Repo)) &&
             terms.All(t => $"{p.Id} !{p.Id} {p.Title} {p.SourceBranch} {p.Repo} {p.Author.Name} {p.Author.UniqueName}"
-                .Contains(t, StringComparison.OrdinalIgnoreCase))).ToArray();
-        var first = visible.SingleOrDefault(p => p.Key == request.Keys[0]);
-        if (first is null || Group(first) is not { } group)
-            throw new InvalidOperationException("The selected PR is no longer eligible or has no verified target. Refresh and retry.");
-        var prs = visible.Where(p => Group(p) == group).OrderBy(p => p.Key, StringComparer.Ordinal).ToArray();
+                .Contains(t, StringComparison.OrdinalIgnoreCase)))
+            .Select(p => (Pr: p, Group: Group(p, snapshot.DefaultBranches)))
+            .Where(p => p.Group is not null).ToArray();
+        var first = visible.SingleOrDefault(p => p.Pr.Key == request.Keys[0]);
+        if (first.Group is not { } group)
+            throw new InvalidOperationException("The selected PR is no longer eligible or its repository's default branch could not be verified. Refresh and retry.");
+        if (visible.Any(p => p.Group != group))
+            throw new InvalidOperationException("Select one repository in the dashboard repository filter.");
+        var prs = visible.Select(p => p.Pr).OrderBy(p => p.Key, StringComparer.Ordinal).ToArray();
         if (!prs.Select(p => p.Key).SequenceEqual(request.Keys.Order(StringComparer.Ordinal)))
             throw new InvalidOperationException("The visible Needs Human group changed. Refresh and retry.");
         return (new(group, prs.Select(p => new MergeOrderMember(p.Key, p.SourceBranch, p.TargetRef, p.MergeOrderSourceCommit,
             p.CurrentTargetCommit, p.MergeOrderIteration, p.MergeStrategy)).ToArray()), prs);
     }
 
-    static MergeOrderGroup? Group(PrView pr) =>
+    static MergeOrderGroup? Identity(PrView pr) =>
         Guid.TryParse(pr.ProjectId, out var project) && Guid.TryParse(pr.RepoId, out var repo) &&
-        pr.TargetRef.StartsWith("refs/heads/", StringComparison.Ordinal)
+        project != Guid.Empty && repo != Guid.Empty && !string.IsNullOrWhiteSpace(pr.Org)
             ? new(pr.Org.ToLowerInvariant(), project, repo, pr.TargetRef) : null;
+
+    static string? DefaultBranch(JsonNode repo)
+    {
+        var value = S(repo["defaultBranch"]);
+        return value.StartsWith("refs/heads/", StringComparison.Ordinal) && value.Length > "refs/heads/".Length ? value : null;
+    }
+
+    static MergeOrderGroup? Group(PrView pr, Dictionary<string, string> defaults) =>
+        Identity(pr) is { } group && defaults.TryGetValue(RepoRef.KeyFor(pr.Org, pr.Project, pr.Repo), out var target) &&
+        target == pr.TargetRef ? group : null;
+
+    internal async Task<Dictionary<string, string>> ReadMergeOrderDefaultBranchesAsync(IEnumerable<PrView> active)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var entries = await Task.WhenAll(active.Where(p => !p.IsHidden)
+            .GroupBy(p => RepoRef.KeyFor(p.Org, p.Project, p.Repo)).Select(async rows =>
+        {
+            var identity = Identity(rows.First());
+            try { return (rows.Key, Branch: identity is null ? null : DefaultBranch(await ReadMergeOrderRepoAsync(identity, limit.Token))); }
+            catch (Exception ex) when (ex is AdoException or InvalidDataException or HttpRequestException or JsonException or
+                OperationCanceledException or InvalidOperationException)
+            { return (rows.Key, Branch: (string?)null); }
+        }));
+        return entries.Where(e => e.Branch is not null).ToDictionary(e => e.Key, e => e.Branch!);
+    }
 
     internal Task<PinnedPr> ReadMergeOrderPinAsync(PrView pr, CancellationToken ct) =>
         ExplainContext.ReadPinAsync(_ado, pr, ct, requireActive: true, ignoreDrafts: true, allowFork: true, verifyPreviewSource: false);
 
     internal async Task<(string Url, string Authorization)> ReadMergeOrderRemoteAsync(PrView pr, MergeOrderGroup group, CancellationToken ct)
     {
-        var repo = await _ado.GetAsync($"https://dev.azure.com/{group.Org}/{group.Project:D}/_apis/git/repositories/{group.Repo:D}?api-version=7.1", ct);
-        if (!Guid.TryParse(S(repo["id"]), out var repoId) || repoId != group.Repo ||
-            !Guid.TryParse(S(repo["project"]?["id"]), out var projectId) || projectId != group.Project)
-            throw new InvalidDataException("ADO did not confirm the selected Git remote identity.");
+        var repo = await ReadMergeOrderRepoAsync(group, ct);
+        RequireDefaultBranch(repo, group);
         var configured = _store.Current.Repos.SingleOrDefault(r =>
             r.Key == $"{pr.Org}/{pr.Project}/{pr.Repo}".ToLowerInvariant());
         if (configured is null) throw new InvalidOperationException("The repository is no longer configured.");
         var url = CheckMergeOrderRemote(configured, S(repo["remoteUrl"]), group);
         return (url, await _ado.GetGitAuthorizationAsync(ct));
+    }
+
+    internal async Task VerifyMergeOrderDefaultBranchAsync(MergeOrderGroup group, CancellationToken ct) =>
+        RequireDefaultBranch(await ReadMergeOrderRepoAsync(group, ct), group);
+
+    static void RequireDefaultBranch(JsonNode repo, MergeOrderGroup group)
+    {
+        if (DefaultBranch(repo) != group.Target)
+            throw new InvalidDataException("ADO did not confirm the selected repository's default branch. Refresh Needs Human and retry.");
+    }
+
+    async Task<JsonNode> ReadMergeOrderRepoAsync(MergeOrderGroup group, CancellationToken ct)
+    {
+        var repo = await _ado.GetAsync($"https://dev.azure.com/{Esc(group.Org)}/{group.Project:D}/_apis/git/repositories/{group.Repo:D}?api-version=7.1", ct);
+        if (!Guid.TryParse(S(repo["id"]), out var repoId) || repoId != group.Repo ||
+            !Guid.TryParse(S(repo["project"]?["id"]), out var projectId) || projectId != group.Project)
+            throw new InvalidDataException("ADO did not confirm the selected Git remote identity.");
+        return repo;
     }
 
     internal static string CheckMergeOrderRemote(RepoRef configured, string raw, MergeOrderGroup group)

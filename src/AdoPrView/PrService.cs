@@ -145,7 +145,7 @@ public sealed partial class PrService
         try
         {
             Publish(new Snapshot { Prs = prev.Prs, LastRefresh = prev.LastRefresh, Refreshing = true, Me = prev.Me, RepoErrors = prev.RepoErrors, MergeCheckStatus = prev.MergeCheckStatus, OrderRevision = prev.OrderRevision,
-                Completed = prev.Completed, CompletedWarnings = prev.CompletedWarnings });
+                Completed = prev.Completed, CompletedWarnings = prev.CompletedWarnings, DefaultBranches = prev.DefaultBranches });
             var settings = _store.Current;
             var repos = settings.Repos.ToList();
             var hidden = new HashSet<string>(settings.Hidden, StringComparer.OrdinalIgnoreCase);
@@ -223,11 +223,12 @@ public sealed partial class PrService
             // A dated completion outranks an active projection whose detail read failed, never an obtained active detail.
             var active = Sort(prs.Where(p => p.IsActive && !(detailFailed.ContainsKey(p.Key) && listedKeys.Contains(p.Key))));
             // Only obtained detail that says completed moves a PR into history.
+            var defaultBranches = settings.MergeOrderAllowValidation ? await ReadMergeOrderDefaultBranchesAsync(active) : new();
             var now = _time.GetUtcNow();
             var moved = prs.Where(p => !p.IsActive).Select(p => ToCompleted(p, since, now)).OfType<CompletedPr>().ToList();
 
             Publish(new Snapshot { Prs = active, LastRefresh = _time.GetUtcNow(), Me = meName ?? prev.Me,
-                RepoErrors = repoErrors.ToList(), MergeCheckStatus = MergeCheckSummary(active, mergeChecks.Count),
+                RepoErrors = repoErrors.ToList(), MergeCheckStatus = MergeCheckSummary(active, mergeChecks.Count), DefaultBranches = defaultBranches,
                 Completed = MergeCompleted(listed.Concat(moved), active),
                 CompletedWarnings = completedWarnings.Where(w => InRepoScope(w.Org, w.Project, w.Repo))
                     .OrderBy(w => w.Repo, StringComparer.OrdinalIgnoreCase)
@@ -239,7 +240,7 @@ public sealed partial class PrService
         catch (Exception ex)
         {
             Publish(new Snapshot { Prs = prev.Prs, LastRefresh = prev.LastRefresh, Error = ex.Message, Me = prev.Me, RepoErrors = prev.RepoErrors, MergeCheckStatus = prev.MergeCheckStatus, OrderRevision = prev.OrderRevision,
-                Completed = prev.Completed, CompletedWarnings = prev.CompletedWarnings });
+                Completed = prev.Completed, CompletedWarnings = prev.CompletedWarnings, DefaultBranches = prev.DefaultBranches });
         }
         finally { _refreshGate.Release(); }
     }
@@ -347,7 +348,7 @@ public sealed partial class PrService
         Publish(new Snapshot { Prs = list, LastRefresh = current.LastRefresh, Refreshing = current.Refreshing,
             Me = current.Me, RepoErrors = current.RepoErrors, MergeCheckStatus = MergeCheckSummary(list, scheduledMergeChecks), OrderRevision = current.OrderRevision,
             Completed = moved is null ? current.Completed : MergeCompleted(current.Completed.Append(moved), list),
-            CompletedWarnings = current.CompletedWarnings });
+            CompletedWarnings = current.CompletedWarnings, DefaultBranches = current.DefaultBranches });
     }
 
     static List<PrView> Sort(IEnumerable<PrView> prs) =>

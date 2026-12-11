@@ -45,18 +45,9 @@
   <div class="statusline" id="statusline"></div>
   <section class="merge-order-panel" id="mergeOrderPanel" aria-label="Needs Human merge order" hidden>
     <div class="merge-order-fields">
-      <label>Repository and target <select id="mergeOrderGroup"></select></label>
-      <label>When no strategy is set <select id="mergeOrderStrategy">
-        <option value="squash">Assume squash</option>
-        <option value="noFastForward">Assume no-fast-forward</option>
-      </select></label>
-      <label>Trusted local Docker image ID <input id="mergeOrderImage" type="text" placeholder="sha256:…" maxlength="71" autocomplete="off" spellcheck="false" aria-describedby="mergeOrderHelp" /></label>
-      <label class="merge-order-opt-in"><input id="mergeOrderOptIn" type="checkbox" /> Run isolated Go vet</label>
-      <button class="btn primary" id="mergeOrderStart" type="button">Run analysis</button>
       <button class="btn" id="mergeOrderStop" type="button" hidden>Cancel</button>
       <button class="btn" id="mergeOrderClear" type="button" disabled>Clear</button>
     </div>
-    <div class="small" id="mergeOrderHelp">Requires a trusted, preloaded Docker Desktop Linux image with Go and offline dependencies. No host checkout, network, or Azure DevOps writes.</div>
     <div class="small" id="mergeOrderScope"></div>
     <p id="mergeOrderStatus" role="status"></p>
     <div class="merge-order-detail-slot">

@@ -13,6 +13,7 @@ internal static class NativeFixSupervisor
 {
     internal sealed class OwnershipException(string message) : InvalidOperationException(message);
     internal sealed class LaunchException(int error, string message) : Win32Exception(error, message);
+    internal sealed class CommandCleanupException(string path, Exception? inner = null) : IOException(path, inner);
     internal sealed record HostJob(bool InJob, uint? InnermostFlags)
     {
         public string Diagnostic => !InJob ? "The launcher is not in a Windows job." :
@@ -201,6 +202,100 @@ internal static class NativeFixSupervisor
         if (!QueryInformationJobObject(job, 1, ref accounting, Marshal.SizeOf<BasicAccounting>(), IntPtr.Zero))
             throw new Win32Exception(Marshal.GetLastWin32Error());
         return accounting.ActiveProcesses;
+    }
+
+    internal static (int ExitCode, byte[] Output, string Error, bool Overflow) RunOwnedCommand(
+        ProcessStartInfo info, int outputLimit, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var job = CreateJobObject(IntPtr.Zero, null);
+        var limits = new ExtendedLimits { Basic = new BasicLimits { LimitFlags = 0x00002000 } };
+        if (job.IsInvalid || !SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf<ExtendedLimits>()))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        var stem = Path.Combine(info.WorkingDirectory, Guid.NewGuid().ToString("N"));
+        File.WriteAllBytes(stem + ".in", []);
+        ProcessInfo child = default;
+        var assigned = false;
+        try
+        {
+            using var input = InheritableFile(stem + ".in", false);
+            using var stdout = InheritableFile(stem + ".out", true);
+            using var stderr = InheritableFile(stem + ".err", true);
+            var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = 0x00000100,
+                StdInput = input.DangerousGetHandle(), StdOutput = stdout.DangerousGetHandle(), StdError = stderr.DangerousGetHandle() };
+            var command = new StringBuilder(Quote(info.FileName) + " " + string.Join(" ", info.ArgumentList.Select(Quote)));
+            var environment = string.Join('\0', info.Environment.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(p => p.Key + "=" + p.Value)) + "\0\0";
+            var pointer = Marshal.StringToHGlobalUni(environment);
+            try
+            {
+                if (!CreateProcess(info.FileName, command, IntPtr.Zero, IntPtr.Zero, true,
+                    0x00000004 | 0x08000000 | 0x00000400, pointer, info.WorkingDirectory, ref startup, out child))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            finally { Marshal.FreeHGlobal(pointer); }
+            // Assign while suspended so no Go subprocess can start outside the job.
+            if (!AssignProcessToJobObject(job, child.Process)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            assigned = true;
+            ct.ThrowIfCancellationRequested();
+            if (ResumeThread(child.Thread) == uint.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error());
+            uint wait;
+            do
+            {
+                ct.ThrowIfCancellationRequested();
+                wait = WaitForSingleObject(child.Process, 50);
+                if (new FileInfo(stem + ".out").Length > outputLimit || new FileInfo(stem + ".err").Length > 64 * 1024)
+                    return (1, [], "", true);
+            } while (wait == 258);
+            if (wait != 0 || !GetExitCodeProcess(child.Process, out var code))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            StopOwnedJob(job, info.WorkingDirectory);
+            return (unchecked((int)code), ReadBounded(stem + ".out", outputLimit), Encoding.UTF8.GetString(
+                ReadBounded(stem + ".err", 64 * 1024)), false);
+        }
+        finally
+        {
+            try
+            {
+                if (assigned) StopOwnedJob(job, info.WorkingDirectory);
+                else if (child.Process != IntPtr.Zero &&
+                    (!TerminateProcess(child.Process, 1) || WaitForSingleObject(child.Process, 10_000) != 0))
+                    throw new CommandCleanupException(info.WorkingDirectory);
+                File.Delete(stem + ".in");
+                File.Delete(stem + ".out");
+                File.Delete(stem + ".err");
+            }
+            finally
+            {
+                if (child.Thread != IntPtr.Zero) CloseHandle(child.Thread);
+                if (child.Process != IntPtr.Zero) CloseHandle(child.Process);
+            }
+        }
+    }
+
+    static void StopOwnedJob(SafeFileHandle job, string path)
+    {
+        try
+        {
+            if (ActiveProcesses(job) == 0) return;
+            if (TerminateJobObject(job, 143))
+            {
+                var elapsed = Stopwatch.StartNew();
+                while (ActiveProcesses(job) != 0 && elapsed.ElapsedMilliseconds < 10_000) Thread.Sleep(50);
+                if (ActiveProcesses(job) == 0) return;
+            }
+        }
+        catch (Win32Exception ex) { throw new CommandCleanupException(path, ex); }
+        throw new CommandCleanupException(path);
+    }
+
+    static byte[] ReadBounded(string path, int limit)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (stream.Length > limit) throw new IOException("Go output exceeded the validation limit.");
+        var data = new byte[(int)stream.Length];
+        stream.ReadExactly(data);
+        return data;
     }
 
     internal static void RequestCancel(Specification s)
@@ -445,7 +540,7 @@ internal static class NativeFixSupervisor
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool SetFilePointerEx(SafeFileHandle file, long distance, IntPtr newPosition, uint method);
     [DllImport("kernel32.dll", EntryPoint = "CreateJobObjectW", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern SafeFileHandle CreateJobObject(IntPtr attributes, string name);
+    static extern SafeFileHandle CreateJobObject(IntPtr attributes, string? name);
     [DllImport("kernel32.dll", EntryPoint = "OpenJobObjectW", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle OpenJobObject(uint access, bool inherit, string name);
     [DllImport("kernel32.dll", SetLastError = true)]

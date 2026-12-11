@@ -79,12 +79,14 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
     Task<MergeOrderResult>? _running;
     Guid _id;
     bool _closed;
-    static readonly string[] Strategies = ["squash", "noFastForward"];
-
-    internal Task<MergeOrderResult> Start(MergeOrderRequest request, Action<MergeOrderProgress> progress)
+    internal Task<MergeOrderResult> Start(MergeOrderRequest request, AppSettings settings, Action<MergeOrderProgress> progress)
     {
-        if (!Strategies.Contains(request.Strategy, StringComparer.Ordinal) || !request.AllowValidation || !MergeOrderDocker.ValidImage(request.Image))
-            throw new InvalidOperationException("Choose a supported merge strategy assumption, enter a trusted local image ID, and opt in to isolated Go vet.");
+        if (!settings.MergeOrderAllowValidation)
+            throw new InvalidOperationException("Enable Run Go vet on the configured host in Settings > Analyze merge order.");
+        var fallback = settings.MergeOrderFallbackStrategy;
+        if (!AppSettings.ValidMergeOrderStrategy(fallback))
+            throw new InvalidOperationException("Choose squash or no-fast-forward in Settings > Analyze merge order.");
+        var host = settings.FixHost();
         var (selection, candidates) = prs.SelectMergeOrder(request);
         lock (_gate)
         {
@@ -93,7 +95,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             _cancel?.Dispose();
             var cancel = _cancel = new();
             _id = request.RunId;
-            _running = Task.Run(() => RunAsync(request, selection, candidates, progress, cancel.Token));
+            _running = Task.Run(() => RunAsync(request, selection, candidates, host, fallback, progress, cancel.Token));
             return _running;
         }
     }
@@ -105,7 +107,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
     }
 
     async Task<MergeOrderResult> RunAsync(MergeOrderRequest request, MergeOrderSelection selection, PrView[] prsForRun,
-        Action<MergeOrderProgress> progress, CancellationToken cancel)
+        (string Backend, string? Distro) host, string fallback, Action<MergeOrderProgress> progress, CancellationToken cancel)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         deadline.CancelAfter(TimeSpan.FromMinutes(10));
@@ -120,6 +122,8 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         var gitDirectory = Path.Combine(directory, "git");
         var scratch = Path.Combine(directory, "model");
         var validatorDirectory = Path.Combine(directory, "validator");
+        var git = new MergeOrderGit(gitDirectory);
+        var validator = new MergeOrderLocal(git, validatorDirectory, host);
 
         void Progress(string stage, int verified = 0, int trials = 0) =>
             progress(new(request.RunId, stage, verified, selection.Members.Length, trials, @base));
@@ -150,17 +154,17 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             }
             if (@base is null) return Result("unavailable", "No current target revision could be pinned. Refresh Needs Human and retry.");
             if (adapters.Values.All(p => p.Pin.Fork)) return Result("complete", "No non-fork PRs could be pinned.");
+            Progress("preparing");
+            var ready = await validator.PrepareAsync(ct);
+            if (ready.Status != "passed") return Result("unavailable", ready.Detail);
             var remote = await prs.ReadMergeOrderRemoteAsync(adapters.Values.First().Pr, selection.Group, ct);
             Directory.CreateDirectory(gitDirectory);
             Directory.CreateDirectory(scratch);
-            Directory.CreateDirectory(validatorDirectory);
-            var git = new MergeOrderGit(gitDirectory);
             await git.InitAsync(ct);
             Progress("fetching");
             if (!await git.FetchAsync(remote.Url, remote.Authorization, @base, ct))
                 return Result("unavailable", "Git could not fetch the exact target commit from the checked Azure DevOps remote.");
 
-            var validator = new MergeOrderDocker(git, validatorDirectory, request.Image);
             Progress("baseline");
             var baseline = await validator.CheckAsync(@base, ct);
             if (baseline.Status != "passed")
@@ -172,13 +176,13 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 if (pin.Fork) continue;
                 var revision = pin.Revision;
                 var assumed = pin.Strategy.Length == 0;
-                var strategy = assumed ? request.Strategy : pin.Strategy;
+                var strategy = assumed ? fallback : pin.Strategy;
                 if (!await git.FetchAsync(remote.Url, remote.Authorization, revision.SourceCommit, ct))
                 {
                     rows[key] = new(key, "unverified", "Git could not fetch the exact pinned source commit.", strategy, assumed);
                     continue;
                 }
-                if (!Strategies.Contains(strategy, StringComparer.Ordinal))
+                if (!AppSettings.ValidMergeOrderStrategy(strategy))
                     rows[key] = new(key, "unverified", "The captured Azure DevOps strategy is unsupported locally.", strategy, assumed);
                 candidates.Add(new($"p{candidates.Count + 1}", key, revision.SourceCommit, revision.BaseCommit, strategy, assumed));
             }
@@ -191,9 +195,12 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 planner = outcome.Planner;
                 order = outcome.Order;
                 if (outcome.ValidationUnavailable)
-                    return Result("unavailable", "Go vet validation became unavailable during a cumulative step. No ranks were assigned.");
+                    return Result("unavailable", rows.Values.First(row => row.Status == "unavailable").Detail + " No ranks were assigned.");
             }
             Progress("verifying", order.Length);
+            try { await prs.VerifyMergeOrderDefaultBranchAsync(selection.Group, ct); }
+            catch (Exception ex) when (IsPinFailure(ex))
+            { return Result("stale", "The repository's default branch could not be reverified. Refresh and rerun."); }
             foreach (var (pr, pin) in adapters.Values)
             {
                 PinnedPr fresh;
@@ -219,11 +226,11 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         catch (Exception ex) when (IsPinFailure(ex) || ex is Win32Exception)
         {
             diagnostic(ex.GetType().Name);
-            return Result("unavailable", ex is IOException or InvalidOperationException ? ex.Message : "Could not start an analysis prerequisite.");
+            return Result("unavailable", ex is IOException or InvalidOperationException or InvalidDataException ? ex.Message : "Could not start an analysis prerequisite.");
         }
         finally
         {
-            MergeOrderGit.DeleteOwnedDirectory(directory);
+            if (!validator.CleanupUnconfirmed) await MergeOrderGit.DeleteOwnedDirectoryAsync(directory);
         }
     }
 

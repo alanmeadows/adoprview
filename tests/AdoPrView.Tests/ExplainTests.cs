@@ -453,11 +453,36 @@ static class ExplainTests
             f.Pr.IsDraft = false;
             f.Pr.Lane = Lane.NeedsHuman;
             await using var merge = new MergeOrderService(f.Service, _ => { });
-            var request = new MergeOrderRequest(Guid.NewGuid(), "needsHuman", "all", "", "", [f.Pr.Key],
-                "squash", "sha256:" + new string('a', 64), true);
-            var result = await merge.Start(request, _ => { });
+            f.Service.Current.DefaultBranches[RepoRef.KeyFor(f.Pr.Org, f.Pr.Project, f.Pr.Repo)] = f.Pr.TargetRef;
+            var request = new MergeOrderRequest(Guid.NewGuid(), "needsHuman", "all", "", "", [f.Pr.Key]);
+            var result = await merge.Start(request, new AppSettings { MergeOrderAllowValidation = true }, _ => { });
             Check(result.Status == "unavailable" && result.Order.Length == 0 &&
                 result.Rows.Single().Status == "unverified", "Invalid ADO repository identity should not produce ranks or fault shutdown");
+        });
+        await test("merge order reads the repository default branch from ADO and refuses changed or missing metadata", async () =>
+        {
+            using var f = new Fixture();
+            f.Pr.IsDraft = false;
+            string? branch = "refs/heads/trunk";
+            var reads = 0;
+            f.AdditionalResponse = request =>
+            {
+                Check(request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath ==
+                    $"/offline/{f.Pr.ProjectId}/_apis/git/repositories/{f.Pr.RepoId}", "Default branch lookup escaped repository scope");
+                reads++;
+                return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(new
+                {
+                    id = f.Pr.RepoId, project = new { id = f.Pr.ProjectId }, defaultBranch = branch,
+                })) };
+            };
+            var map = await f.Service.ReadMergeOrderDefaultBranchesAsync([f.Pr, f.Pr]);
+            Check(map[RepoRef.KeyFor(f.Pr.Org, f.Pr.Project, f.Pr.Repo)] == branch && reads == 1, "Default branch was guessed or fetched per PR");
+            var selected = new MergeOrderGroup(f.Pr.Org, Guid.Parse(f.Pr.ProjectId), Guid.Parse(f.Pr.RepoId), branch);
+            await f.Service.VerifyMergeOrderDefaultBranchAsync(selected, default);
+            branch = "refs/heads/main";
+            await Throws<InvalidDataException>(() => f.Service.VerifyMergeOrderDefaultBranchAsync(selected, default));
+            branch = null;
+            Check((await f.Service.ReadMergeOrderDefaultBranchesAsync([f.Pr])).Count == 0, "Missing default branch was guessed");
         });
         await test("Explain invalid paths/sides/ranges cannot change repository/revision or issue HTTP requests", async () =>
         {

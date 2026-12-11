@@ -374,7 +374,8 @@ function renderHeader() {
   $('#draftFilter').hidden = !S.settings?.ignoreDrafts;
   document.querySelectorAll('#scope button').forEach(b => b.classList.toggle('on', b.dataset.scope === S.scope));
   $('#laneCounters').innerHTML = Object.entries(LANES).map(([k, m]) => {
-    const n = k === 'completed' ? completedVisible().length : vis.filter((p) => !ignoredDraft(p) && p.lane === k).length;
+    const n = k === 'completed' ? completedVisible().length : k === 'needsHuman' ? mergeOrderLaneRows().length
+      : vis.filter((p) => !ignoredDraft(p) && p.lane === k).length;
     const partial = k === 'completed' && S.scope !== 'drafts' && completedWarningsForSelection().length > 0;
     return `<button class="lane-btn ${S.lane === k ? 'on' : ''} ${n || partial ? '' : 'zero'} ${n && (k === 'needsHuman' || k === 'blocked') ? 'pulse' : ''}" data-lane="${k}" style="--c:${m.c}"${partial ? ' title="Loaded matches; some completed history may be missing."' : ''}>
       <span class="bar"></span><span class="n">${n}${partial ? '+' : ''}</span><span class="l"><b>${m.label}</b><span>${m.short}</span></span></button>`;
@@ -2204,6 +2205,16 @@ function renderDrawer() {
       <p class="help">Switching retains both backends' settings. Legacy WSL runs keep their original host and work. Use each run's exact Cancel control; unavailable tools leave a recovery warning, never a replay on a different backend.</p>
     </div>
     <div class="section">
+      <h4>Analyze merge order</h4>
+      <div class="field"><label for="mergeOrderFallbackStrategy">When Azure DevOps has no merge strategy</label>
+        <select id="mergeOrderFallbackStrategy">
+          <option value="squash" ${st.mergeOrderFallbackStrategy !== 'noFastForward' ? 'selected' : ''}>Assume squash</option>
+          <option value="noFastForward" ${st.mergeOrderFallbackStrategy === 'noFastForward' ? 'selected' : ''}>Assume no-fast-forward</option>
+        </select></div>
+      <label class="check"><input type="checkbox" id="mergeOrderAllowValidation" ${st.mergeOrderAllowValidation ? 'checked' : ''}/> Run Go vet on the configured host</label>
+      <p class="help">Uses installed Go on Windows or the WSL distro selected in Copilot Fix. It checks disposable copies of PR code targeting the repository's default branch. This is not a security sandbox; enable only for repositories you trust.</p>
+    </div>
+    <div class="section">
       <h4>Copilot triage instructions</h4>
       <p class="help">Override the "Ask" in new Fix prompts. Leave empty to keep the default (drive the PR to green, no auto-complete). Required gates and execution boundaries still apply.</p>
       <div class="field"><label for="triageInstructions">Custom Ask (override)</label><textarea id="triageInstructions" placeholder="Default instructions">${esc(st.triageInstructions || '')}</textarea></div>
@@ -2373,6 +2384,8 @@ async function onDrawerAction(act, el) {
             ? storedAdditionalInstructions : additionalInstructions,
           nativeRepoDirectories: checkoutMappings('native'),
           fixBackend: $('#fixBackend').value,
+          mergeOrderAllowValidation: $('#mergeOrderAllowValidation').checked,
+          mergeOrderFallbackStrategy: $('#mergeOrderFallbackStrategy').value,
           wslDistro: $('#wslDistro').value,
           wslRepoDirectories: checkoutMappings('wsl'),
         }, true);

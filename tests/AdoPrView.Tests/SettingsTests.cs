@@ -10,6 +10,35 @@ static class SettingsTests
 
     public static async Task Run(Func<string, Func<Task>, Task> test)
     {
+        await test("merge order settings persist opt-in and validate fallback without resetting older saves", () => InDir(dir =>
+        {
+            var path = Path.Combine(dir, "settings.json");
+            var store = new SettingsStore(path);
+            Check(!store.Current.MergeOrderAllowValidation && store.Current.MergeOrderFallbackStrategy == "squash",
+                "Merge order should default to no consent and squash");
+            using var http = new HttpClient();
+            var prs = new PrService(new AdoClient(http, _ => Task.FromResult(new AuthenticationHeaderValue("Bearer", "offline"))), store);
+            string? reply = null;
+            var bridge = new Bridge(prs, store, text => { reply = text; return Task.CompletedTask; }, _ => { });
+            var form = JsonSerializer.SerializeToNode(store.Current, Bridge.Json)!.AsObject();
+            void Save() => bridge.HandleAsync(new JsonObject { ["id"] = 1, ["method"] = "saveSettings",
+                ["params"] = new JsonObject { ["settings"] = form.DeepClone() } }.ToJsonString()).GetAwaiter().GetResult();
+            form["mergeOrderAllowValidation"] = true;
+            form["mergeOrderFallbackStrategy"] = "rebase";
+            Save();
+            Check(reply!.Contains("Choose squash or no-fast-forward") && !store.Current.MergeOrderAllowValidation, "Invalid strategy partially saved consent");
+            form["mergeOrderFallbackStrategy"] = "noFastForward";
+            Save();
+            form.Remove("mergeOrderAllowValidation");
+            form.Remove("mergeOrderFallbackStrategy");
+            Save();
+            var saved = new SettingsStore(path).Current;
+            Check(saved.MergeOrderAllowValidation && saved.MergeOrderFallbackStrategy == "noFastForward", "Older settings save erased the merge order preferences");
+            form["mergeOrderAllowValidation"] = false;
+            Save();
+            saved = new SettingsStore(path).Current;
+            Check(!saved.MergeOrderAllowValidation && saved.MergeOrderFallbackStrategy == "noFastForward", "Revoking consent reset the fallback");
+        }));
         await test("settings Fix backend defaults Windows and selected targets require their own explicit path and distro", () =>
         {
             var repo = new RepoRef { Org = "org", Project = "project", Repo = "repo" };
