@@ -53,6 +53,7 @@ function setup(search = '?mock=1', native = false) {
     isMine: true, lane: 'needsHuman', humanActions: ['pop', 'autocomplete'], gates: {},
   };
   hooks.S.settings = { repos: [{}], hidden: [], whitelist: [], autoComplete: { mergeStrategy: 'squash' }, refreshSeconds: 120, mergeCheckMinutes: 10 };
+  elements.set('#completedHistoryLimit', { value: '100' });
   hooks.S.settings.videoSpeech = { voice: 'offline-voice' };
   hooks.S.snap = { prs: [pr], lastRefresh: new Date().toISOString(), approvalProvider: { name: 'Sample approval' } };
   return { hooks, pr, window, elements, dialogs, document, context, element, sent };
@@ -1762,22 +1763,54 @@ test('failed-build log tails with equal build and log ids stay separate per orga
   assert.equal(calls.filter(([m]) => m === 'logTail').length, 3);
 });
 
+test('Completed history setting renders the legacy default, preserves zero and refuses invalid drafts', async () => {
+  const { hooks, window, elements } = setup();
+  hooks.renderDrawer();
+  assert.match(elements.get('#drawerBody').innerHTML, /id="completedHistoryLimit"[^>]+value="100"/);
+  for (const id of ['refreshSeconds', 'mergeCheckMinutes', 'triageInstructions', 'additionalTriageInstructions',
+    'wslDistro', 'mergeStrategy', 'notifications', 'sound', 'deleteSourceBranch', 'transitionWorkItems'])
+    elements.set('#' + id, { value: '', checked: false });
+  const limits = [];
+  window.MockHost.rpc = async (method, { settings }) => {
+    assert.equal(method, 'saveSettings');
+    limits.push(settings.completedHistoryLimit);
+    return settings;
+  };
+  const input = elements.get('#completedHistoryLimit');
+  for (const value of ['', '-1', '3.5', '2147483648']) {
+    input.value = value;
+    await hooks.onDrawerAction('save', {});
+  }
+  assert.deepEqual(limits, [], 'Invalid values do not reach the native settings save');
+  for (const value of ['1250', '0']) {
+    input.value = value;
+    await hooks.onDrawerAction('save', {});
+  }
+  assert.deepEqual(limits, [1250, 0]);
+  hooks.renderDrawer();
+  assert.match(elements.get('#drawerBody').innerHTML, /id="completedHistoryLimit"[^>]+value="0"/);
+});
+
 test('Completed lane is opt-in read-only history: counts, warnings, filters, Open/Hide/Undo and no active actions', async () => {
   const { hooks, pr, window, elements } = setup();
   const done = { key: 'other:96', id: 96, repo: 'history-only', title: 'Merged change', isMine: true,
     url: 'https://dev.azure.com/contoso/Sample/_git/history-only/pullrequest/96', closed: '2026-01-02T00:00:00Z', closedBy: null };
   const friend = { ...done, key: 'other:94', id: 94, title: 'Friend change', isMine: false, author: { name: 'Riley' } };
   const lanes = () => elements.get('#laneCounters').innerHTML;
-  const chip = lane => lanes().match(new RegExp(`data-lane="${lane}"[^>]*>\\s*<span class="bar"></span><span class="n">(\\d+)`))[1];
-  hooks.setSnapshot({ ...hooks.S.snap, completed: [], completedWarnings: ['sample-service: Checked 100 completions in this repository; watched PRs may be missing.'] });
+  const chip = lane => lanes().match(new RegExp(`data-lane="${lane}"[^>]*>\\s*<span class="bar"></span><span class="n">(\\d+\\+?)</span>`))[1];
+  hooks.setSnapshot({ ...hooks.S.snap, completed: [], completedWarnings: ['sample-service: Checked 100 completions in this repository; some PRs may be missing.'] });
   hooks.renderHeader();
-  assert.equal(chip('completed'), '0');
+  assert.equal(chip('completed'), '0+');
   assert.equal(hooks.baseVisible().length, 1, 'All/totals remain active-only');
   hooks.S.lane = 'completed'; hooks.renderRows();
-  assert.match(elements.get('#rows').innerHTML, /Checked 100 completions in this repository; watched PRs may be missing\./, 'Capped history warns with zero matches');
+  assert.match(elements.get('#rows').innerHTML, /Checked 100 completions in this repository; some PRs may be missing\./, 'Capped history warns with zero matches');
   assert.equal(elements.get('#empty').hidden, false);
+  assert.match(elements.get('#empty').innerHTML, /No loaded completed PRs match the current filters\. History may be incomplete\./);
 
-  hooks.setSnapshot({ ...hooks.S.snap, completed: [done, friend] });
+  hooks.setSnapshot({ ...hooks.S.snap, completed: [done, friend], completedWarnings: ['history-only: Completed history incomplete: synthetic failure'] });
+  assert.equal(chip('completed'), '2+');
+  assert.match(elements.get('#rows').innerHTML, /Completed history incomplete: synthetic failure/);
+  hooks.setSnapshot({ ...hooks.S.snap, completedWarnings: [] });
   hooks.renderHeader();
   assert.equal(chip('completed'), '2', 'History-only snapshot change updates the chip');
   assert.match(elements.get('#repoFilter').innerHTML, /<option >history-only<\/option>/);

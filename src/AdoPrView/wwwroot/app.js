@@ -292,6 +292,10 @@ function completedVisible() {
   });
 }
 
+function completedCountMayBeIncomplete() {
+  return S.scope !== 'drafts' && !!S.snap.completedWarnings?.length;
+}
+
 // --------------------------------------------------------------- rendering
 function rowsInUse() {
   const focused = document.activeElement;
@@ -370,8 +374,9 @@ function renderHeader() {
   document.querySelectorAll('#scope button').forEach(b => b.classList.toggle('on', b.dataset.scope === S.scope));
   $('#laneCounters').innerHTML = Object.entries(LANES).map(([k, m]) => {
     const n = k === 'completed' ? completedVisible().length : vis.filter((p) => !ignoredDraft(p) && p.lane === k).length;
-    return `<button class="lane-btn ${S.lane === k ? 'on' : ''} ${n ? '' : 'zero'} ${n && (k === 'needsHuman' || k === 'blocked') ? 'pulse' : ''}" data-lane="${k}" style="--c:${m.c}">
-      <span class="bar"></span><span class="n">${n}</span><span class="l"><b>${m.label}</b><span>${m.short}</span></span></button>`;
+    const partial = k === 'completed' && completedCountMayBeIncomplete();
+    return `<button class="lane-btn ${S.lane === k ? 'on' : ''} ${n || partial ? '' : 'zero'} ${n && (k === 'needsHuman' || k === 'blocked') ? 'pulse' : ''}" data-lane="${k}" style="--c:${m.c}"${partial ? ' title="Loaded matches; some completed history may be missing."' : ''}>
+      <span class="bar"></span><span class="n">${n}${partial ? '+' : ''}</span><span class="l"><b>${m.label}</b><span>${m.short}</span></span></button>`;
   }).join('');
 
   const repos = [...new Set([...S.snap.prs, ...(S.snap.completed || [])].map((p) => p.repo))].sort();
@@ -536,7 +541,9 @@ function renderCompletedRows() {
     </div>
   </div>`).join('');
   empty.hidden = !!shown.length;
-  if (!shown.length) empty.innerHTML = '<div class="big">✨</div><h2>Nothing here</h2><div>No completed PRs from the last 7 days match the current filters.</div>';
+  if (!shown.length) empty.innerHTML = `<div class="big">✨</div><h2>Nothing here</h2><div>${completedCountMayBeIncomplete()
+    ? 'No loaded completed PRs match the current filters. History may be incomplete.'
+    : 'No completed PRs from the last 7 days match the current filters.'}</div>`;
   syncIdCues();
 }
 
@@ -2149,6 +2156,8 @@ function renderDrawer() {
       <p class="help">Exclude drafts from attention counts, notifications and automatic merge checks. Find them with the Ignored drafts filter. Publishing resumes monitoring on the next refresh; existing Fix runs are not stopped.</p>
       <div class="field"><label>Refresh every (seconds)</label><input type="number" id="refreshSeconds" min="30" max="3600" value="${st.refreshSeconds}" /></div>
       <div class="field"><label>Merge-conflict re-check every (minutes)</label><input type="number" id="mergeCheckMinutes" min="1" max="240" value="${st.mergeCheckMinutes}" /></div>
+      <div class="field"><label for="completedHistoryLimit">Completed PRs per repository</label><input type="number" id="completedHistoryLimit" min="0" max="2147483647" step="1" value="${st.completedHistoryLimit ?? 100}" aria-describedby="completedHistoryLimitHelp" required /></div>
+      <p class="help" id="completedHistoryLimitHelp">Maximum completions to check per repository in the last 7 days, before view filters. Enter 0 for no limit.</p>
       <label class="check"><input type="checkbox" id="notifications" ${st.notifications ? 'checked' : ''}/> Tray notifications (closing the window keeps it in the tray)</label>
       <label class="check"><input type="checkbox" id="sound" ${st.sound ? 'checked' : ''}/> Play chime for new Needs Human PRs</label>
     </div>
@@ -2330,11 +2339,16 @@ async function onDrawerAction(act, el) {
         S.hideUndo = S.hideUndo.filter((h) => h.key.toLowerCase() !== el.dataset.key.toLowerCase());
         break;
       case 'save': {
+        const historyLimitInput = $('#completedHistoryLimit').value;
+        const completedHistoryLimit = Number(historyLimitInput);
+        if (!historyLimitInput.trim() || !Number.isInteger(completedHistoryLimit) || completedHistoryLimit < 0 || completedHistoryLimit > 2147483647)
+          throw new Error('Completed PRs per repository must be a non-negative whole number (0 for unlimited).');
         const additionalInstructions = $('#additionalTriageInstructions').value;
         const storedAdditionalInstructions = S.settings.additionalTriageInstructions;
         await saveSettings({
           refreshSeconds: +$('#refreshSeconds').value || 120,
           mergeCheckMinutes: +$('#mergeCheckMinutes').value || 10,
+          completedHistoryLimit,
           notifications: $('#notifications').checked,
           sound: $('#sound').checked,
           ignoreDrafts: $('#ignoreDrafts').checked,

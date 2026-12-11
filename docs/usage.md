@@ -139,10 +139,13 @@ each lane. Click a counter to filter by it.
 - **Completed** — read-only history of PRs in your repositories that ADO
   reports as completed (merged) in the last 7 days, newest first, narrowed by
   the scope switch. It is opt-in: **All** and the counts beside it stay
-  active-only. Each full refresh checks up to 100 completions per repository;
-  when that limit is reached, a note says some PRs may be missing, even if none
-  matched. If history cannot be read,
-  the note says so and active PRs are unaffected. Completed rows have only
+  active-only. **Settings > Polling > Completed PRs per repository** limits
+  each refresh to 100 completions per repository by default, before view
+  filters. Set it to another whole number or to **0** to read every page in
+  the last 7 days. Azure DevOps does not guarantee newest-first retrieval
+  when the limit is reached. If some history may be missing, the count shows
+  the loaded matches with a `+` and the view explains why. Active PRs are
+  unaffected. Completed rows have only
   **Open** (and **Hide** from the row menu, undone with Ctrl+Z). A PR that ADO
   reports completed during a refresh moves there once; abandoned PRs never
   appear. A running Fix for that PR keeps its output and **Cancel run** below

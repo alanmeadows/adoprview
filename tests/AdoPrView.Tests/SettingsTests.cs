@@ -151,6 +151,45 @@ static class SettingsTests
             Check(store.Current.Notifications && store.Current.Sound, "New settings should enable notifications and sound");
             Check(store.Current.Theme == "light", "New settings must default to Light Mode");
         }));
+        await test("settings completed history defaults for legacy files, persists limits including zero, and rejects invalid input", () => InDir(dir =>
+        {
+            var path = Path.Combine(dir, "settings.json");
+            const string legacy = """{"refreshSeconds":45,"futureTop":"KEEP"}""";
+            File.WriteAllText(path, legacy);
+            var store = new SettingsStore(path);
+            Check(store.Current.CompletedHistoryLimit == 100 && File.ReadAllText(path) == legacy, "Legacy settings did not keep the default");
+            using var http = new HttpClient();
+            var prs = new PrService(new AdoClient(http, _ => Task.FromResult(new AuthenticationHeaderValue("Bearer", "offline"))), store);
+            string? reply = null;
+            int kicks = 0;
+            var bridge = new Bridge(prs, store, text => { reply = text; return Task.CompletedTask; }, _ => kicks++);
+            void Save(string field) => bridge.HandleAsync("{\"id\":1,\"method\":\"saveSettings\",\"params\":{\"settings\":{\"refreshSeconds\":45" +
+                field + "}}}").GetAwaiter().GetResult();
+            foreach (var valid in new[] { 42, 0 })
+            {
+                Save($",\"completedHistoryLimit\":{valid}");
+                Check(reply?.Contains("\"error\"") == false && new SettingsStore(path).Current.CompletedHistoryLimit == valid,
+                    "Valid completed history limit failed to save: " + reply);
+            }
+            Save("");
+            var saved = File.ReadAllText(path);
+            Check(new SettingsStore(path).Current.CompletedHistoryLimit == 0 && kicks == 3, "Legacy save erased unlimited or did not refresh");
+            foreach (var invalid in new[] { "-1", "2.5", "2147483648", "\"0\"", "null" })
+            {
+                Save(",\"completedHistoryLimit\":" + invalid);
+                Check(reply?.Contains("\"error\"") == true && File.ReadAllText(path) == saved &&
+                    store.Current.CompletedHistoryLimit == 0 && kicks == 3, "Invalid limit was not rejected: " + invalid);
+            }
+            File.WriteAllText(path, """{"completedHistoryLimit":-1}""");
+            try { _ = new SettingsStore(path); }
+            catch (SettingsLoadException ex)
+            {
+                Check(ex.Message.Contains("non-negative whole number") && File.ReadAllText(path) == """{"completedHistoryLimit":-1}""",
+                    "Invalid stored limit was not explained or changed the file");
+                return;
+            }
+            throw new Exception("Invalid stored limit loaded without an error");
+        }));
         foreach (var original in new[] { "github", "light", "dark", "future-theme" })
             await test($"theme bridge persists supported choices and preserves unrelated settings from {original}", () => InDir(dir =>
             {
