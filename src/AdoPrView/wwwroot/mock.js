@@ -19,7 +19,7 @@
         sourceRef: `refs/heads/${o.branch || 'sample-change'}`, targetRef: 'refs/heads/main', iterationId: 4, vote: 0 } },
     approval: o.approval === undefined && repo === 'sample-service' ? { title: 'Request approval via the sample provider for only this PR' } : o.approval || null,
     created: iso(o.created || 60 * 30), updated: iso(o.updated || 20), description: o.description || '',
-    mergeStatus: o.mergeStatus || 'succeeded', mergeFailure: null, mergeStale: !!o.stale, lastMergeTargetCommit: 'abc',
+    mergeStatus: o.mergeStatus || 'succeeded',
     autoCompleteBy: o.autoCompleteBy ?? null, mergeStrategy: o.autoCompleteBy ? 'squash' : null, lane,
     blockers: o.blockers || [], waiting: o.waiting || [], humanActions: o.human || [], gates: o.gates, policies: o.policies || [],
     failedBuilds: o.failedBuilds || [], threads: o.threads || [], reviewers: o.reviewers || [], agency: o.agency || { state: 'clean', detail: 'No issues on iteration #4' }, error: null,

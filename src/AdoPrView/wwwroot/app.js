@@ -1258,6 +1258,7 @@ function gateCell(p, g) {
   if (g === 'autocomplete' && gate.state === 'human') clickable = true;
   if (g === 'reviews' && gate.state === 'human') clickable = true;
   if (['fail', 'warn', 'pending'].includes(gate.state) && ['build', 'merge', 'comments', 'agency', 'checks', 'reviews'].includes(g)) clickable = true;
+  if (g === 'merge' && gate.state === 'na') clickable = true;
   const inspection = clickable && !['pop', 'autocomplete'].includes(g);
   const tip = [gate.label, gate.detail].filter(Boolean).join(' — ');
   return `<div class="gate"><span class="pill ${gate.state} ${clickable ? 'click' : ''}" ${clickable ? `data-act="gate" data-gate="${g}"` : ''} ${inspection ? `role="button" tabindex="0" aria-expanded="${S.expanded.has(p.key)}"` : ''} title="${esc(tip)}"><i></i><span>${esc(gate.label)}</span></span></div>`;
@@ -1526,13 +1527,11 @@ function renderDetail(p) {
 
   const ac = autoCompleteDescription(p);
   right.push(`<div class="card"><h3>Merge <span class="grow"></span>
-      <button class="mini" data-act="restartMerge" title="Ask ADO to recompute the merge against the latest target">${svg('merge')} Re-check merge</button>
+      <button class="mini" data-act="restartMerge" title="Ask ADO to recompute the merge for the latest source and target">${svg('merge')} Re-check merge</button>
       <button class="mini ${p.autoCompleteBy ? 'auto-set' : ''}" data-act="${p.autoCompleteBy ? 'cancelAuto' : 'autocomplete'}" title="${esc(autoCompleteTitle(p))}" aria-label="${esc(autoCompleteTitle(p))}" ${autoCompleteBusy(p.key) ? 'disabled aria-busy="true"' : ''}>${svg(autoCompleteBusy(p.key) ? 'refresh' : p.autoCompleteBy ? 'x' : 'zap')} ${p.autoCompleteBy ? 'Cancel auto-complete' : 'Set auto-complete'}</button></h3>
     <div class="body"><div class="error" role="status" data-auto-complete-error ${S.autoCompleteErrors.has(p.key) ? '' : 'hidden'}>${esc(S.autoCompleteErrors.get(p.key) || '')}</div><dl class="kv">
-      <dt>Merge status</dt><dd>${esc(p.mergeStatus || '—')}${p.mergeStale ? ' <span class="small">(preview target is stale or missing)</span>' : ''}${p.mergeFailure ? `<div class="small">${esc(p.mergeFailure)}</div>` : ''}</dd>
-      <dt>Merge re-check</dt><dd>${p.mergeRecheckRequestedAt ? `Triggered ${esc(new Date(p.mergeRecheckRequestedAt).toLocaleString())}; merge status comes from the PR read` : 'No restart requested this session'}
-        ${p.mergeCheckError ? `<div class="error">${esc(p.mergeCheckError)}</div>` : ''}
-        ${p.mergeRecheckError ? `<div class="error">${esc(p.mergeRecheckError)}</div>` : ''}</dd>
+      <dt>Merge preview</dt><dd>${esc(p.gates?.merge?.label || '—')}${p.gates?.merge?.detail ? `<div class="small">${esc(p.gates.merge.detail)}</div>` : ''}</dd>
+      <dt>Merge re-check</dt><dd>${p.mergeRecheckRequestedAt ? `ADO accepted a request at ${esc(new Date(p.mergeRecheckRequestedAt).toLocaleString())}` : 'No accepted request this session'}</dd>
       <dt>Branches</dt><dd><code>${esc(p.sourceBranch)}</code> → <code>${esc(p.targetBranch)}</code></dd>
       <dt>Auto-complete</dt><dd data-auto-complete-state>${ac}</dd>
       <dt>${esc(botName())}</dt><dd>${esc(p.agency?.detail || '—')}</dd>
@@ -2155,7 +2154,7 @@ function renderDrawer() {
       <label class="check"><input type="checkbox" id="ignoreDrafts" ${st.ignoreDrafts ? 'checked' : ''}/> Ignore draft PRs</label>
       <p class="help">Exclude drafts from attention counts, notifications and automatic merge checks. Find them with the Ignored drafts filter. Publishing resumes monitoring on the next refresh; existing Fix runs are not stopped.</p>
       <div class="field"><label>Refresh every (seconds)</label><input type="number" id="refreshSeconds" min="30" max="3600" value="${st.refreshSeconds}" /></div>
-      <div class="field"><label>Merge-conflict re-check every (minutes)</label><input type="number" id="mergeCheckMinutes" min="1" max="240" value="${st.mergeCheckMinutes}" /></div>
+      <div class="field"><label>Merge re-check retry interval (minutes)</label><input type="number" id="mergeCheckMinutes" min="1" max="240" value="${st.mergeCheckMinutes}" /></div>
       <div class="field"><label for="completedHistoryLimit">Completed PRs per repository</label><input type="number" id="completedHistoryLimit" min="0" max="2147483647" step="1" value="${st.completedHistoryLimit ?? 100}" aria-describedby="completedHistoryLimitHelp" required /></div>
       <p class="help" id="completedHistoryLimitHelp">Maximum completions to check per repository in the last 7 days, before view filters. Enter 0 for no limit.</p>
       <label class="check"><input type="checkbox" id="notifications" ${st.notifications ? 'checked' : ''}/> Tray notifications (closing the window keeps it in the tray)</label>

@@ -342,48 +342,35 @@ opens the build in your browser.
 
 ## Automatic merge re-checks
 
-The app sends ADO's actual **Restart merge** request (`PATCH mergeOptions`),
-not just a cached `mergeStatus` read. Stale previews (including missing preview
-target commits) are checked on the configured merge interval, at the next normal
-refresh; the current defaults are 10 minutes and 2 minutes respectively.
+The app compares the commits ADO evaluated with the current source and target
+branch heads. A matching preview can be **Clean** or **Conflicts**; only a
+matching conflict is a merge blocker. **Previous result** means an older
+preview was clean, and **Earlier conflict** means an older preview conflicted.
+Neither tells you whether the current commits merge. Missing commit evidence
+or a ref-read failure is **Unverified**.
 
-Each refresh shares one ref read per repository/target branch. When an observed
-target head changes, one sweep rechecks **eligible monitored active, non-hidden PRs**,
-including formerly clean previews and PRs in other repositories. This detects
-external merges without depending on watched authors or a disappearing Needs
-Human row. A target push also counts; hides, filters, lane changes and incomplete
-PR lists do not. Multiple changed refs in one refresh share a sweep, and
-unchanged refs do not repeatedly force it.
+The dashboard publishes before making automatic re-check requests. Each normal
+refresh can process up to four eligible PRs, prioritizing **Earlier conflict**.
+Automatic requests are limited to your and watched authors' active, monitored
+PRs, excluding hidden PRs and ignored drafts. A source or target change affects
+only the PRs whose preview no longer matches. The app skips current conflicts
+and does not restart queued or unset evaluations. Once ADO finishes, the next
+check uses the latest observed heads rather than replaying intermediate changes.
+The expanded Merge card still offers **Re-check merge**.
 
-Observed **Conflicts** are excluded from every automatic restart, including
-stale-target checks, forced sweeps and retries. Normal read-only refreshes still
-consume ADO's source-push-driven merge result; automatic eligibility resumes
-once ADO reports a non-conflict status. The deliberate **Re-check merge** command
-in the expanded Merge card remains available. Conflicts never claim an automatic
-re-check is queued.
+The app preserves the existing `PATCH mergeOptions` request. **Accepted** means
+ADO accepted that request; only an ADO read can show **Queued** or a changed
+evaluation. If the read is unchanged, the previous preview stays visible.
+Automatic re-checks make at most two attempts for the same source/target pair.
+An accepted but unchanged result waits the configured merge retry interval
+(10 minutes by default); a failed write waits at least one refresh interval.
+Errors and request timestamps appear in the Merge card.
 
-Already queued/notSet evaluations are never cancelled. Deferred work is picked
-up after those finish or a failed PR read recovers. Restart failures appear in
-the row's Merge details and status line and retry on a subsequent normal refresh
-(at least one refresh interval later). PATCH is only the trigger; the app reads
-the PR once afterward and uses its `mergeStatus`, with later normal PR GETs
-updating the observation. There is no client-side merge operation or timeout
-grace. A successful current-target result can be **Clean** immediately.
-ADO's `queued` is **Queued**; `notSet` or an unknown status is **Unknown**, not
-proof a task is running. Neither status is restarted automatically or manually.
-Stale previews remain **Stale**, target/read failures remain **Unverified**, and
-failed triggers show **Retry needed**. Accepted triggers retain their timestamp
-and merge-cadence retry spacing even if the follow-up PR read fails; that read
-error does not become a failed write or prompt an eager duplicate trigger.
-
-Pending or unverified merge information does not hide otherwise available human
-actions: **Needs Human** can appear in the first snapshot without any clock
-advance. Other pending builds/checks/review-bot gates still take precedence, as
-do observed conflicts, failure and policy rejection (**Blocked**). With no
-human work, an unverified merge stays **Waiting**.
-Ref-read failures are visible and retried on the next refresh.
-Existing merge options are preserved. No merge, branch push, policy change or
-auto-complete change is part of these automatic checks.
+An earlier, pending, or unverified preview does not suppress available human
+actions. Build, policy, and review blockers still take precedence, as do
+current conflicts, merge failures, and policy rejections. With no human work,
+an unverified preview stays **Waiting**. A re-check does not merge the PR,
+push a branch, change policy, or set auto-complete.
 
 ## Inline Proof of Presence (compatibility prototype)
 

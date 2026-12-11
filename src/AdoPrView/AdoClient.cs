@@ -99,8 +99,11 @@ public sealed class AdoClient
         return JsonNode.Parse(output.ToArray()) ?? throw new InvalidDataException("ADO returned empty JSON.");
     }
     public Task<JsonNode> PatchAsync(string url, JsonNode body, CancellationToken ct = default) => SendJsonAsync(HttpMethod.Patch, url, body, ct);
-    internal Task<JsonNode> PatchOnceAsync(string url, JsonNode body, Func<bool>? beforeSend = null) =>
-        SendJsonAsync(HttpMethod.Patch, url, body, default, retry: false, beforeSend);
+    internal async Task PatchOnceAsync(string url, JsonNode body, Func<bool>? beforeSend = null)
+    {
+        using var response = await SendAsync(() => JsonRequest(HttpMethod.Patch, url, body),
+            default, retry: false, buffer: false, beforeSend: beforeSend);
+    }
     internal Task<JsonNode> PutOnceAsync(string url, JsonNode body) => SendJsonAsync(HttpMethod.Put, url, body, default, retry: false);
     internal Task<JsonNode> PostOnceAsync(string url, JsonNode body, CancellationToken ct) => SendJsonAsync(HttpMethod.Post, url, body, ct, retry: false);
     public async Task DeleteAsync(string url, CancellationToken ct = default)
@@ -114,15 +117,17 @@ public sealed class AdoClient
         return await resp.Content.ReadAsStringAsync(ct);
     }
 
-    async Task<JsonNode> SendJsonAsync(HttpMethod method, string url, JsonNode? body, CancellationToken ct, bool retry = true, Func<bool>? beforeSend = null)
+    static HttpRequestMessage JsonRequest(HttpMethod method, string url, JsonNode? body)
     {
-        using var resp = await SendAsync(() =>
-        {
-            var req = new HttpRequestMessage(method, url);
-            req.Headers.Accept.Add(new("application/json"));
-            if (body != null) req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
-            return req;
-        }, ct, retry, beforeSend: beforeSend);
+        var req = new HttpRequestMessage(method, url);
+        req.Headers.Accept.Add(new("application/json"));
+        if (body != null) req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+        return req;
+    }
+
+    async Task<JsonNode> SendJsonAsync(HttpMethod method, string url, JsonNode? body, CancellationToken ct, bool retry = true)
+    {
+        using var resp = await SendAsync(() => JsonRequest(method, url, body), ct, retry);
         var text = await resp.Content.ReadAsStringAsync(ct);
         return string.IsNullOrWhiteSpace(text) ? new JsonObject() : JsonNode.Parse(text)!;
     }

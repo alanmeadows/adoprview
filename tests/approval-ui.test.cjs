@@ -1149,9 +1149,28 @@ test('Needs Human keeps pending merge diagnostics without promising all machine 
   assert.match(hooks.actionButtons(pr), /data-act="pop"/);
   assert.match(hooks.actionButtons(pr), /data-act="autocomplete"/);
   const detail = hooks.renderDetail(pr);
-  assert.match(detail, /Triggered .*merge status comes from the PR read/);
-  assert.match(detail, /<dt>Merge status<\/dt><dd>queued/);
+  assert.match(detail, /ADO accepted a request at /);
+  assert.match(detail, /<dt>Merge preview<\/dt><dd>Queued/);
   assert.doesNotMatch(detail, /awaiting ADO result/);
+});
+
+test('merge pill and drawer distinguish previous results from conflict and accepted from queued', () => {
+  const { hooks, pr, elements } = setup();
+  pr.mergeRecheckRequestedAt = '2026-01-01T00:00:00Z';
+  pr.gates.merge = { state: 'na', label: 'Previous result', detail: 'ADO accepted a re-check; no new evaluation observed yet.' };
+  hooks.setSnapshot({ ...hooks.S.snap, prs: [pr] });
+  assert.match(elements.get('#rows').innerHTML, /pill na click[^>]*data-gate="merge"[^>]*>.*Previous result/);
+  let detail = hooks.renderDetail(pr);
+  assert.match(detail, /<dt>Merge preview<\/dt><dd>Previous result.*no new evaluation observed yet/);
+  assert.doesNotMatch(detail, /<dd>Queued|<dd>Clean/);
+
+  pr.gates.merge = { state: 'warn', label: 'Earlier conflict', detail: 'ADO reported conflicts for older revisions.' };
+  hooks.renderRows();
+  assert.match(elements.get('#rows').innerHTML, /pill warn click[^>]*data-gate="merge"[^>]*>.*Earlier conflict/);
+  detail = hooks.renderDetail(pr);
+  assert.match(detail, /<dt>Merge preview<\/dt><dd>Earlier conflict/);
+  assert.match(detail, /data-act="restartMerge"/);
+  assert.match(hooks.actionButtons(pr), /data-act="pop"/);
 });
 
 test('addressed review bot finding leaves only PoP plus human sign-off', () => {
@@ -1349,7 +1368,7 @@ test('new arrivals append without reordering survivors; removals and filters kee
 test('merge outcomes are neutral for in-flight skips and explicit on missing confirmations', async () => {
   const { hooks, pr, window, elements } = setup();
   pr.mergeRecheckRequestedAt = '2026-01-01T00:00:00Z';
-  pr.mergeRecheckError = 'Restart denied; retry later';
+  pr.gates.merge = { state: 'warn', label: 'Unverified', detail: 'Restart denied; retry later' };
   assert.match(hooks.renderDetail(pr), /Restart denied; retry later/);
   window.MockHost.rpc = async () => ({ requested: false, message: 'Already checking; not restarted' });
   await hooks.onAction('restartMerge', {}, pr.key);

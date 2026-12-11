@@ -5,47 +5,105 @@ namespace AdoPrView;
 
 public sealed partial class PrService
 {
-    sealed record MergeTarget(string RepoKey, string Repo, string Api, string RepoId, string Ref)
-    {
-        public string Key => $"{Api}{RepoId}/{Ref}";
-    }
+    const int MergeChecksPerRefresh = 4;
+    const int MergeAttemptsPerRevision = 2;
+    readonly record struct MergePins(string Source, string Target);
+    readonly record struct MergeObservation(string Status, MergePins? Pins, string? EvaluationId);
 
     sealed class MergeCheck
     {
         public DateTimeOffset? RequestedAt;
         public DateTimeOffset NextAttempt;
-        public bool DetectionFailed;
+        public MergePins? AttemptedPins;
+        public int Attempts;
+        public long ForceHandled;
+        public MergeObservation? AttemptedObservation;
+        public MergeObservation? BeforeRequest;
         public string? Error;
     }
 
-    readonly ConcurrentDictionary<string, MergeTarget> _mergeTargets = new(StringComparer.Ordinal);
-    readonly Dictionary<string, string> _observedMergeHeads = new(StringComparer.Ordinal);
     readonly Dictionary<string, MergeCheck> _mergeChecks = new(StringComparer.OrdinalIgnoreCase);
-    readonly Dictionary<string, long> _mergeSweepHandled = new(StringComparer.OrdinalIgnoreCase);
-    long _mergeSweep;
+    long _mergeForce;
 
     static bool MergeRestartDeferred(string status) => status is "queued" or "notSet";
-    static bool MergeConflicted(string status) => status == "conflicts";
-    static bool AutomaticMergeCheckEligible(PrView pr) => !MergeConflicted(pr.MergeStatus) && !MergeRestartDeferred(pr.MergeStatus);
+    static bool TerminalMerge(string status) => status is "succeeded" or "conflicts" or "failure" or "rejectedByPolicy";
     TimeSpan MergeCadence => TimeSpan.FromMinutes(Math.Max(1, _store.Current.MergeCheckMinutes));
     bool Monitored(PrView pr) => pr.IsActive && !pr.IsHidden && !pr.IsIgnoredDraft && !(_store.Current.IgnoreDrafts && pr.IsDraft) &&
         !_store.Current.Hidden.Contains(pr.Key, StringComparer.OrdinalIgnoreCase) &&
         _store.Current.Repos.Any(r => r.Key == $"{pr.Org}/{pr.Project}/{pr.Repo}".ToLowerInvariant());
 
-    static void SetMergeStaleness(PrView pr) =>
-        pr.MergeStale = pr.CurrentTargetCommit is { Length: > 0 } head &&
-            !head.Equals(pr.LastMergeTargetCommit, StringComparison.OrdinalIgnoreCase);
+    static string? MergeCommit(string? sha) =>
+        sha is { Length: 40 or 64 } && sha.All(Uri.IsHexDigit) && sha.Any(c => c != '0') ? sha.ToLowerInvariant() : null;
 
-    Task<string> TargetHeadAsync(RepoRef repo, string api, string repoId, string targetRef,
-        ConcurrentDictionary<string, Lazy<Task<string>>> heads)
+    static MergePins? Pins(string? source, string? target) =>
+        MergeCommit(source) is { } s && MergeCommit(target) is { } t ? new(s, t) : null;
+    static MergePins? CurrentPins(PrView pr) => Pins(pr.CurrentSourceCommit, pr.CurrentTargetCommit);
+    static MergeObservation ObserveMerge(PrView pr) =>
+        new(pr.MergeStatus, Pins(pr.LastMergeSourceCommit, pr.LastMergeTargetCommit), pr.MergeEvaluationId);
+
+    internal static MergeFreshness PreviewFreshness(PrView pr) =>
+        CurrentPins(pr) is not { } current || ObserveMerge(pr).Pins is not { } preview ? MergeFreshness.Unverified
+        : current == preview ? MergeFreshness.Current : MergeFreshness.Earlier;
+
+    static Gate MergeGate(PrView pr)
     {
-        var target = new MergeTarget(repo.Key, repo.Repo, api, repoId, targetRef);
-        _mergeTargets[target.Key] = target;
-        return CachedHead(target, heads);
+        var freshness = PreviewFreshness(pr);
+        var guidance = (pr.IsMine || pr.IsWatched) && !pr.MergeRecheckLimitReached
+            ? "Awaiting scheduled re-check." : "Use Re-check merge to request a new preview.";
+        Gate gate = pr.MergeStatus switch
+        {
+            "failure" => new("fail", "Failed", pr.MergeFailure),
+            "rejectedByPolicy" => new("fail", "Rejected"),
+            "queued" => new("pending", "Queued", "ADO reports a queued merge evaluation; human actions can proceed."),
+            "succeeded" when freshness == MergeFreshness.Current => new("ok", "Clean"),
+            "conflicts" when freshness == MergeFreshness.Current => new("fail", "Conflicts", $"Conflicts with {pr.TargetBranch}"),
+            "succeeded" when freshness == MergeFreshness.Earlier => new("na", "Previous result", $"An earlier preview was clean; the current revisions have not been verified. {guidance}"),
+            "conflicts" when freshness == MergeFreshness.Earlier => new("warn", "Earlier conflict", $"ADO reported conflicts for older revisions; the current revisions have not been verified. {guidance}"),
+            "succeeded" or "conflicts" => new("warn", "Unverified", "The current source and target commits could not both be matched to the ADO preview."),
+            _ => new("warn", "Unknown", "ADO has not reported a completed merge preview."),
+        };
+        var details = new[] { gate.Detail, pr.MergeCheckError, pr.MergeRecheckError,
+            pr.MergeRecheckAwaitingEvidence ? "ADO accepted a re-check; no new evaluation observed yet." : null };
+        return gate with { Detail = string.Join(" ", details.Where(s => !string.IsNullOrEmpty(s))) };
     }
 
-    Task<string> CachedHead(MergeTarget target, ConcurrentDictionary<string, Lazy<Task<string>>> heads) =>
-        heads.GetOrAdd(target.Key, _ => new(() => GetHeadAsync(target.Api, target.RepoId, target.Ref))).Value;
+    Task<string> CachedMergeHead(string api, string repoId, string branchRef,
+        ConcurrentDictionary<string, Lazy<Task<string>>> heads) =>
+        heads.GetOrAdd($"{api}{repoId}/{branchRef}", _ => new(() => GetHeadAsync(api, repoId, branchRef))).Value;
+
+    async Task ReadMergeHeadsAsync(PrView pr, JsonNode json, ConcurrentDictionary<string, Lazy<Task<string>>> heads)
+    {
+        var targetRef = S(json["targetRefName"]);
+        var sourceRef = S(json["sourceRefName"]);
+        pr.CurrentSourceCommit = pr.CurrentTargetCommit = pr.MergeCheckError = null;
+        if (targetRef != pr.TargetRef || Branch(sourceRef) != pr.SourceBranch)
+        {
+            pr.MergeCheckError = "PR branches changed; refresh the PR before re-checking its merge preview.";
+            return;
+        }
+
+        var api = Api(pr.Org, pr.Project);
+        var target = ReadHead("target", api, pr.RepoId, targetRef);
+        var fork = json["forkSource"]?["repository"];
+        var forkId = S(fork?["id"]);
+        var forkProject = S(fork?["project"]?["id"]);
+        var source = json["forkSource"] is null || forkId.Equals(pr.RepoId, StringComparison.OrdinalIgnoreCase)
+            ? ReadHead("source", api, pr.RepoId, sourceRef)
+            : !string.IsNullOrEmpty(forkProject) && !string.IsNullOrEmpty(forkId)
+                ? ReadHead("source", Api(pr.Org, forkProject), forkId, sourceRef)
+                : Task.FromResult<(string? Head, string? Error)>((null, "Cannot verify merge source: ADO did not identify the fork repository and project."));
+        var (targetHead, targetError) = await target;
+        var (sourceHead, sourceError) = await source;
+        pr.CurrentTargetCommit = targetHead;
+        pr.CurrentSourceCommit = sourceHead;
+        pr.MergeCheckError = sourceError is null ? targetError : targetError is null ? sourceError : $"{targetError} {sourceError}";
+
+        async Task<(string? Head, string? Error)> ReadHead(string side, string branchApi, string repoId, string branchRef)
+        {
+            try { return (await CachedMergeHead(branchApi, repoId, branchRef, heads), null); }
+            catch (Exception ex) { return (null, $"Cannot verify merge {side}: {ex.Message}"); }
+        }
+    }
 
     MergeCheck CheckFor(PrView pr)
     {
@@ -53,97 +111,99 @@ public sealed partial class PrService
         return check;
     }
 
-    void ApplyMergeCheckState(PrView pr)
+    void ApplyMergeCheckState(PrView pr, bool freshObservation = true)
     {
         var check = CheckFor(pr);
-        if (pr.MergeCheckError is not null) check.DetectionFailed = true;
-        if (MergeConflicted(pr.MergeStatus)) _mergeSweepHandled[pr.Key] = _mergeSweep;
+        if (freshObservation && check.BeforeRequest is { } before)
+        {
+            var observed = ObserveMerge(pr);
+            // A successful HTTP write is not evidence that ADO ran a new evaluation.
+            if (observed.Status == "queued" || TerminalMerge(observed.Status) &&
+                (observed.Status != before.Status || observed.Pins is not null && observed.Pins != before.Pins ||
+                 observed.EvaluationId is not null && observed.EvaluationId != before.EvaluationId))
+                check.BeforeRequest = null;
+        }
         pr.MergeRecheckRequestedAt = check.RequestedAt;
+        pr.MergeRecheckAwaitingEvidence = check.BeforeRequest is not null;
         pr.MergeRecheckPending = pr.MergeStatus == "queued";
         pr.MergeRecheckFailure = check.Error;
         pr.MergeRecheckRetryAt = check.NextAttempt;
+        pr.MergeRecheckLimitReached = check.Attempts >= MergeAttemptsPerRevision && CurrentPins(pr) == check.AttemptedPins;
+        pr.MergeRecheckRetryEligible = CanAutomaticallyRecheck(pr) && NeedsAutomaticCheck(pr, check);
         SetMergeRecheckError(pr);
     }
 
     static void SetMergeRecheckError(PrView pr) =>
         pr.MergeRecheckError = pr.MergeRecheckFailure is null ? null : pr.MergeRecheckFailure + (
-            !pr.IsMine && !pr.IsWatched ? " Use Re-check merge to retry."
-            : MergeConflicted(pr.MergeStatus) ? " Automatic re-checks are paused while ADO reports conflicts."
+            !pr.IsMine && !pr.IsWatched || pr.MergeRecheckLimitReached ? " Use Re-check merge to retry."
+            : !pr.MergeRecheckRetryEligible ? " Automatic re-checks are paused without a verified eligible preview."
             : $" Retrying on a later refresh (not before {pr.MergeRecheckRetryAt:u}).");
 
-    async Task<string> RecheckMergesAsync(List<PrView> prs, ConcurrentDictionary<string, Lazy<Task<string>>> heads,
-        ConcurrentBag<string> errors, bool force)
-    {
-        var repoKeys = _store.Current.Repos.Select(r => r.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var moved = false;
-        // Retain known target refs even when the last watched PR disappears: its
-        // merge (including one by an unwatched author) still advances the ref.
-        var observations = await Task.WhenAll(_mergeTargets.Values.Select(async target =>
-        {
-            if (!repoKeys.Contains(target.RepoKey))
-            {
-                _mergeTargets.TryRemove(target.Key, out _);
-                return (target.Key, Head: (string?)null, Removed: true);
-            }
-            try { return (target.Key, Head: (string?)await CachedHead(target, heads), Removed: false); }
-            catch (Exception ex)
-            {
-                errors.Add($"Merge target {target.Repo}/{Branch(target.Ref)}: {ex.Message}");
-                return (target.Key, Head: (string?)null, Removed: false);
-            }
-        }));
-        foreach (var observation in observations)
-        {
-            if (observation.Removed) { _observedMergeHeads.Remove(observation.Key); continue; }
-            if (observation.Head is null) continue;
-            if (_observedMergeHeads.TryGetValue(observation.Key, out var old) &&
-                !old.Equals(observation.Head, StringComparison.OrdinalIgnoreCase)) moved = true;
-            _observedMergeHeads[observation.Key] = observation.Head;
-        }
-        if (force || moved) _mergeSweep++;
+    static bool CanAutomaticallyRecheck(PrView pr) => CurrentPins(pr) is not null && TerminalMerge(pr.MergeStatus) &&
+        (pr.MergeStatus != "conflicts" || PreviewFreshness(pr) == MergeFreshness.Earlier);
 
-        var now = _time.GetUtcNow();
-        var periodic = now - _lastMergeCheck >= MergeCadence;
-        var requested = 0;
-        var deferredSweep = false;
-        var retried = false;
-        // Sequential writes plus AdoClient's shared throttle bound the sweep.
+    bool NeedsAutomaticCheck(PrView pr, MergeCheck check) => check.ForceHandled < _mergeForce ||
+        (check.Error is not null && check.AttemptedPins == CurrentPins(pr) && check.AttemptedObservation == ObserveMerge(pr)) ||
+        (pr.MergeStatus is "succeeded" or "conflicts" && PreviewFreshness(pr) != MergeFreshness.Current);
+
+    bool AutomaticCheckDue(PrView pr, MergeCheck check)
+    {
+        if (!Monitored(pr) || (!pr.IsMine && !pr.IsWatched) || !CanAutomaticallyRecheck(pr)) return false;
+        var samePins = check.AttemptedPins == CurrentPins(pr);
+        if (samePins && check.Attempts >= MergeAttemptsPerRevision) return false;
+        if ((samePins || check.BeforeRequest is not null || check.Error is not null) &&
+            _time.GetUtcNow() < check.NextAttempt) return false;
+        return NeedsAutomaticCheck(pr, check);
+    }
+
+    List<PrView> PlanMergeChecks(List<PrView> prs, bool force)
+    {
+        if (force) _mergeForce++;
         foreach (var pr in prs.Where(p => p.Error is null && Monitored(p)))
         {
             ApplyMergeCheckState(pr);
-            var check = CheckFor(pr);
-            var sweep = _mergeSweepHandled.GetValueOrDefault(pr.Key) < _mergeSweep;
-            var retryNeeded = check.Error is not null;
-            var retry = retryNeeded && now >= check.NextAttempt;
-            var recovered = check.DetectionFailed && pr.MergeCheckError is null;
-            var due = check.RequestedAt is null || now >= check.NextAttempt;
-            // Automatic re-checks write to ADO, so they stay limited to your and watched authors' PRs.
-            if ((pr.IsMine || pr.IsWatched) && AutomaticMergeCheckEligible(pr) &&
-                (!retryNeeded || now >= check.NextAttempt) &&
-                (sweep || retry || pr.MergeStale && due && (periodic || recovered || check.RequestedAt is not null)))
-            {
-                try
-                {
-                    if ((await RequestMergeCheckAsync(pr, automatic: true)).Requested)
-                    {
-                        requested++;
-                        deferredSweep |= sweep;
-                        retried |= retry;
-                    }
-                }
-                catch (Exception ex) { RecordMergeFailure(pr, ex); }
-            }
-            if (pr.MergeCheckError is null) check.DetectionFailed = false;
-            ApplyMergeCheckState(pr);
+            if (pr.MergeStatus == "conflicts" && PreviewFreshness(pr) != MergeFreshness.Earlier)
+                CheckFor(pr).ForceHandled = _mergeForce;
             Classify(pr);
         }
-        if (periodic) _lastMergeCheck = now;
+        return prs.Where(p => p.Error is null && AutomaticCheckDue(p, CheckFor(p)))
+            .OrderByDescending(p => p.MergeStatus == "conflicts")
+            .ThenBy(p => CheckFor(p).RequestedAt)
+            .Take(MergeChecksPerRefresh).ToList();
+    }
+
+    string MergeCheckSummary(IEnumerable<PrView> prs, int scheduled = 0)
+    {
         var visible = prs.Where(p => p.Error is null && Monitored(p)).ToList();
-        var pending = visible.Count(p => p.MergeStatus == "queued");
-        var unknown = visible.Count(p => p.MergeStatus is not ("queued" or "succeeded" or "conflicts" or "failure" or "rejectedByPolicy"));
-        var failed = visible.Count(p => p.MergeRecheckError is not null || p.MergeCheckError is not null);
-        var reason = moved ? "target branch advanced" : force ? "forced sweep" : deferredSweep ? "deferred sweep" : retried ? "retry" : "scheduled stale checks";
-        return $"Merge re-check: {requested} requested ({reason}), {pending} queued, {unknown} unknown, {failed} with re-check/target errors";
+        var accepted = visible.Count(p => p.MergeRecheckRequestedAt is not null);
+        return $"Merge re-check: {accepted} {(accepted == 1 ? "PR" : "PRs")} with accepted requests" +
+            $"{(scheduled > 0 ? $", {scheduled} scheduled" : "")}, " +
+            $"{visible.Count(p => p.MergeRecheckAwaitingEvidence)} awaiting ADO evidence, " +
+            $"{visible.Count(p => p.MergeRecheckPending)} queued by ADO, " +
+            $"{visible.Count(p => p.MergeRecheckError is not null || p.MergeCheckError is not null)} with re-check/ref errors";
+    }
+
+    async Task RunMergeChecksAsync(List<PrView> planned)
+    {
+        for (var i = 0; i < planned.Count; i++)
+        {
+            var pr = planned[i].CopyForMergeCheck();
+            var remaining = planned.Count - i - 1;
+            try
+            {
+                await RequestMergeCheckAsync(pr, automatic: true, accepted: () =>
+                    PublishMergeCheck(pr.CopyForMergeCheck(), remaining, freshObservation: false));
+            }
+            catch (Exception ex) { RecordMergeFailure(pr, ex); }
+            PublishMergeCheck(pr, remaining);
+        }
+    }
+
+    void PublishMergeCheck(PrView pr, int scheduled = 0, bool freshObservation = true)
+    {
+        ApplyMergeCheckState(pr, freshObservation);
+        Classify(pr);
+        ReplaceOne(pr, scheduled);
     }
 
     void RecordMergeFailure(PrView pr, Exception ex)
@@ -153,70 +213,88 @@ public sealed partial class PrService
         check.Error = $"Merge re-check failed: {ex.Message}.";
     }
 
-    void ReadMergeFields(PrView pr, JsonNode json)
+    static void ReadMergeFields(PrView pr, JsonNode json)
     {
-        if (json["isDraft"] is not null) pr.IsDraft = B(json["isDraft"]);
-        pr.IsIgnoredDraft = _store.Current.IgnoreDrafts && pr.IsDraft;
-        if (json["mergeStatus"] is not null) pr.MergeStatus = S(json["mergeStatus"]);
-        if (json["status"] is not null) { pr.IsActive = S(json["status"]) == "active"; pr.CompletedAt = CompletedAt(json); }
-        if (json.AsObject().ContainsKey("lastMergeTargetCommit")) pr.LastMergeTargetCommit = S(json["lastMergeTargetCommit"]?["commitId"]);
+        pr.MergeStatus = S(json["mergeStatus"]);
+        pr.LastMergeSourceCommit = S(json["lastMergeSourceCommit"]?["commitId"]);
+        pr.LastMergeTargetCommit = S(json["lastMergeTargetCommit"]?["commitId"]);
+        pr.MergeEvaluationId = S(json["mergeId"]) is { Length: > 0 } id && id != Guid.Empty.ToString() ? id : null;
         pr.MergeFailure = json["mergeFailureMessage"] is null ? null : S(json["mergeFailureMessage"]);
-        SetMergeStaleness(pr);
     }
 
-    async Task<MergeRecheckResult> RequestMergeCheckAsync(PrView pr, bool automatic = false)
+    async Task ReadMergeDetailAsync(PrView pr, JsonNode json)
     {
-        if (!Monitored(pr)) return new(false, $"!{pr.Id} is hidden or no longer monitored; no merge re-check requested.");
+        if (I(json["pullRequestId"]) != pr.Id ||
+            !S(json["repository"]?["id"]).Equals(pr.RepoId, StringComparison.OrdinalIgnoreCase) ||
+            !S(json["repository"]?["project"]?["id"]).Equals(pr.ProjectId, StringComparison.OrdinalIgnoreCase))
+            throw new AdoException("ADO returned a different PR identity; the result was not applied.");
+        if (S(json["status"]) is not { Length: > 0 } status || S(json["mergeStatus"]).Length == 0)
+            throw new AdoException("ADO did not return the PR's active and merge status.");
+        if (_store.Current.IgnoreDrafts && json["isDraft"] is null)
+            throw new AdoException("ADO did not confirm whether the PR is a draft.");
+        if (json["isDraft"] is not null) pr.IsDraft = B(json["isDraft"]);
+        pr.IsIgnoredDraft = _store.Current.IgnoreDrafts && pr.IsDraft;
+        pr.IsActive = status == "active";
+        pr.CompletedAt = CompletedAt(json);
+        ReadMergeFields(pr, json);
+        if (Monitored(pr)) await ReadMergeHeadsAsync(pr, json, new());
+    }
+
+    async Task<MergeRecheckResult> RequestMergeCheckAsync(PrView pr, bool automatic = false, Action? accepted = null)
+    {
+        var skipped = new MergeRecheckResult(false, $"!{pr.Id} is no longer active, monitored or eligible; no merge re-check requested.");
+        if (!Monitored(pr)) return skipped;
+        var check = CheckFor(pr);
         var cur = await _ado.GetAsync(PrApi(pr));
-        if (string.IsNullOrEmpty(S(cur["status"]))) throw new AdoException("ADO did not return the PR's active status.");
-        if (_store.Current.IgnoreDrafts && cur["isDraft"] is null)
-            throw new AdoException("ADO did not confirm whether the PR is a draft; no merge re-check requested.");
-        ReadMergeFields(pr, cur);
-        if (!Monitored(pr)) return new(false, $"!{pr.Id} is an ignored draft or no longer monitored; no merge re-check requested.");
-        if (!pr.IsActive) return new(false, $"!{pr.Id} is no longer active; no merge re-check requested.");
-        if (MergeRestartDeferred(pr.MergeStatus)) return new(false, $"!{pr.Id} reports merge status {pr.MergeStatus}; it was not restarted.");
-        // The watch list may have changed during the sweep or the read above.
+        await ReadMergeDetailAsync(pr, cur);
+        ApplyMergeCheckState(pr);
         MarkWatched([pr]);
-        var notWatched = new MergeRecheckResult(false, $"!{pr.Id} is not by you or a watched author; no automatic merge re-check requested.");
-        if (automatic && !pr.IsMine && !pr.IsWatched) return notWatched;
-        if (automatic && !AutomaticMergeCheckEligible(pr))
+        if (!Monitored(pr)) return skipped;
+        if (MergeRestartDeferred(pr.MergeStatus))
+            return new(false, $"!{pr.Id} reports merge status {pr.MergeStatus}; it was not restarted.");
+        if (check.BeforeRequest is not null && _time.GetUtcNow() < check.NextAttempt)
+            return new(false, $"ADO already accepted a re-check for !{pr.Id}; no new evaluation has been observed yet.");
+        if (automatic && !AutomaticCheckDue(pr, check))
         {
-            ApplyMergeCheckState(pr);
-            return new(false, $"!{pr.Id} has merge conflicts; automatic re-checks are paused.");
+            if (pr.MergeStatus == "conflicts" && PreviewFreshness(pr) != MergeFreshness.Earlier) check.ForceHandled = _mergeForce;
+            return skipped;
         }
-        // Do not retry a write inside HttpClient: the next refresh revalidates
-        // active/in-flight state before an explicit, observable retry.
+
+        // Keep the existing REST trigger; only a subsequent GET is evaluation evidence.
         var mergeOptions = cur["mergeOptions"]?.DeepClone() ?? new JsonObject();
-        JsonNode result;
         try
         {
-            // The send can wait for a throttle slot and token; recheck the watch list just before it goes out.
-            result = await _ado.PatchOnceAsync(PrApi(pr), new JsonObject { ["mergeOptions"] = mergeOptions },
-                automatic ? () => { MarkWatched([pr]); return pr.IsMine || pr.IsWatched; } : null);
+            await _ado.PatchOnceAsync(PrApi(pr), new JsonObject { ["mergeOptions"] = mergeOptions }, () =>
+            {
+                MarkWatched([pr]);
+                if (!Monitored(pr) || automatic && (!pr.IsMine && !pr.IsWatched)) return false;
+                var pins = CurrentPins(pr);
+                if (check.AttemptedPins != pins) { check.AttemptedPins = pins; check.Attempts = 0; }
+                check.Attempts++;
+                check.AttemptedObservation = ObserveMerge(pr);
+                if (automatic) check.ForceHandled = _mergeForce;
+                return true;
+            });
         }
-        catch (AdoRequestSkippedException) { return notWatched; }
-        ReadMergeFields(pr, result);
-        var check = CheckFor(pr);
+        catch (AdoRequestSkippedException) { return skipped; }
+
         check.RequestedAt = _time.GetUtcNow();
         check.NextAttempt = check.RequestedAt.Value + MergeCadence;
         check.Error = null;
-        _mergeSweepHandled[pr.Key] = _mergeSweep;
-        // PATCH is a trigger, not a client-side operation to poll. Read the PR
-        // once; a read failure must not turn an accepted write into a failed one.
-        try
-        {
-            var observed = await _ado.GetAsync(PrApi(pr));
-            if (string.IsNullOrEmpty(S(observed["status"])) || observed["mergeStatus"] is null)
-                throw new AdoException("ADO did not return the PR's active and merge status.");
-            ReadMergeFields(pr, observed);
-        }
+        check.BeforeRequest = ObserveMerge(pr);
+        accepted?.Invoke();
+
+        try { await ReadMergeDetailAsync(pr, await _ado.GetAsync(PrApi(pr))); }
         catch (Exception ex)
         {
-            var warning = $"Merge re-check was accepted, but PR read-back failed: {ex.Message}.";
-            pr.MergeCheckError = string.Join(" ", new[] { pr.MergeCheckError, warning }.Where(e => e is not null));
-            return new(true, warning);
+            pr.MergeCheckError = $"ADO accepted the merge re-check, but PR read-back failed: {ex.Message}.";
+            pr.CurrentSourceCommit = pr.CurrentTargetCommit = null;
+            return new(true, pr.MergeCheckError);
         }
-        return new(true, $"Merge re-check requested for !{pr.Id}; ADO reports {pr.MergeStatus}.");
+        ApplyMergeCheckState(pr);
+        return new(true, pr.MergeRecheckPending ? $"ADO accepted the merge re-check for !{pr.Id} and reports it queued."
+            : pr.MergeRecheckAwaitingEvidence ? $"ADO accepted the merge re-check for !{pr.Id}; no new evaluation observed yet."
+            : $"ADO accepted the merge re-check for !{pr.Id}. Latest observed preview: {MergeGate(pr).Label}.");
     }
 
     public async Task<MergeRecheckResult> RestartMergeAsync(string key)
@@ -227,26 +305,16 @@ public sealed partial class PrService
             var existing = Find(key);
             if (!Monitored(existing)) return new(false, $"!{existing.Id} is hidden or no longer monitored; no merge re-check requested.");
             var repo = _store.Current.Repos.First(r => r.Key == $"{existing.Org}/{existing.Project}/{existing.Repo}".ToLowerInvariant());
-            var pr = await BuildAsync(repo, existing.Id, (await GetMeAsync(repo.Org)).Id, new());
-            ApplyMergeCheckState(pr);
+            var pr = await BuildAsync(repo, existing.Id, (await GetMeAsync(repo.Org)).Id, new(), PopTarget.FromPr(existing));
             MergeRecheckResult result;
-            try
-            {
-                result = MergeRestartDeferred(pr.MergeStatus)
-                    ? new(false, $"!{pr.Id} reports merge status {pr.MergeStatus}; it was not restarted.")
-                    : await RequestMergeCheckAsync(pr);
-            }
+            try { result = await RequestMergeCheckAsync(pr, accepted: () => PublishMergeCheck(pr.CopyForMergeCheck(), freshObservation: false)); }
             catch (Exception ex)
             {
                 RecordMergeFailure(pr, ex);
-                ApplyMergeCheckState(pr);
-                Classify(pr);
-                ReplaceOne(pr);
+                PublishMergeCheck(pr);
                 throw new InvalidOperationException(pr.MergeRecheckError, ex);
             }
-            ApplyMergeCheckState(pr);
-            Classify(pr);
-            ReplaceOne(pr);
+            PublishMergeCheck(pr);
             return result;
         }
         finally { _refreshGate.Release(); }
