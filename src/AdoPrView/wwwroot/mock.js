@@ -164,7 +164,7 @@ Fixes AB#1234`;
     }
   };
   markWatched();
-  const snapshot = { prs, completed, completedWarnings: ['sample-service: Checked 100 completions in this repository; some PRs may be missing.'], lastRefresh: iso(0.4), refreshing: false, error: null, repoErrors: [], me: 'Sam Example',
+  const snapshot = { prs, completed, completedWarnings: [{ org, project, repo: 'sample-service', message: 'Checked 100 completions in this repository; some PRs may be missing.' }], lastRefresh: iso(0.4), refreshing: false, error: null, repoErrors: [], me: 'Sam Example',
     approvalProvider: { name: 'Sample approval', linkUrl: null, linkLabel: null }, approvalProviderError: null };
   const runs = new Map();
   const explanations = new Map();

@@ -13,7 +13,8 @@ public sealed class RepoRef
     public string? ProjectId { get; set; }
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; set; }
 
-    [JsonIgnore] public string Key => $"{Org}/{Project}/{Repo}".ToLowerInvariant();
+    internal static string KeyFor(string org, string project, string repo) => $"{org}/{project}/{repo}".ToLowerInvariant();
+    [JsonIgnore] public string Key => KeyFor(Org, Project, Repo);
     [JsonIgnore] public string WebUrl => $"https://dev.azure.com/{Org}/{Uri.EscapeDataString(Project)}/_git/{Uri.EscapeDataString(Repo)}";
 
     public static RepoRef? Parse(string input)

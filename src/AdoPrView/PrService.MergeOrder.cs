@@ -29,7 +29,7 @@ public sealed partial class PrService
             p.IsActive && !p.IsDraft && !p.IsIgnoredDraft && p.Lane == Lane.NeedsHuman && p.Error is null &&
             !p.IsHidden && !hidden.Contains(p.Key) &&
             (request.Scope == "all" || p.IsMine || request.Scope == "watched" && p.IsWatched) &&
-            (request.Repo.Length == 0 || request.Repo == p.Repo) &&
+            (request.Repo.Length == 0 || request.Repo == RepoRef.KeyFor(p.Org, p.Project, p.Repo)) &&
             terms.All(t => $"{p.Id} !{p.Id} {p.Title} {p.SourceBranch} {p.Repo} {p.Author.Name} {p.Author.UniqueName}"
                 .Contains(t, StringComparison.OrdinalIgnoreCase))).ToArray();
         var first = visible.SingleOrDefault(p => p.Key == request.Keys[0]);

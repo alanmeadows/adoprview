@@ -34,18 +34,21 @@ internal static class MergeOrderTests
             var project = Guid.NewGuid();
             var repo = Guid.NewGuid();
             var otherRepo = Guid.NewGuid();
-            PrView Pr(string key, Guid repoId, string target, Lane lane = Lane.NeedsHuman, bool draft = false) => new()
+            PrView Pr(string key, Guid repoId, string target, Lane lane = Lane.NeedsHuman, bool draft = false, string org = "fixture") => new()
             {
                 Key = key, Id = int.Parse(key), ProjectId = project.ToString(), RepoId = repoId.ToString(),
-                Org = "fixture", Project = "Sample", Repo = "shared-name", TargetRef = "refs/heads/" + target,
+                Org = org, Project = "Sample", Repo = "shared-name", TargetRef = "refs/heads/" + target,
                 Title = "Synthetic change", Author = new("Fixture", null, null), Url = "", Lane = lane, IsDraft = draft,
             };
-            var snapshot = new Snapshot { Prs = [Pr("1", repo, "main"), Pr("2", otherRepo, "main"), Pr("3", repo, "other"),
+            var snapshot = new Snapshot { Prs = [Pr("1", repo, "main"), Pr("2", otherRepo, "main", org: "other"), Pr("3", repo, "other"),
                 Pr("4", repo, "main", Lane.Waiting), Pr("5", repo, "main", draft: true), Pr("6", repo, "main")] };
             var request = new MergeOrderRequest(Guid.NewGuid(), "needsHuman", "all", "", "", ["1", "6"], "squash", "", true);
             var selection = PrService.SelectMergeOrder(snapshot, new(), request).Selection;
             Check(selection.Group.Repo == repo && selection.Group.Target == "refs/heads/main" &&
                 selection.Members.Select(p => p.Key).SequenceEqual(["1", "6"]), "Wrong target group or membership");
+            Check(PrService.SelectMergeOrder(snapshot, new(), request with { Repo = "fixture/sample/shared-name" }).Selection.Group == selection.Group,
+                "The qualified repository filter rejected its own group");
+            Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Repo = "other/sample/shared-name" }));
             Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Keys = ["1"] }));
             Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Keys = ["1", "4", "6"] }));
             Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Lane = "" }));

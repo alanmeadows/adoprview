@@ -92,6 +92,8 @@ public sealed record CompletedPr(string Key, int Id, string Title, string Url, s
     public bool IsWatched { get; set; }
 }
 
+public sealed record CompletedHistoryWarning(string Org, string Project, string Repo, string Message);
+
 public sealed class Snapshot
 {
     public long Revision { get; set; }
@@ -101,7 +103,7 @@ public sealed class Snapshot
     public string? Error { get; init; }
     public List<string> RepoErrors { get; init; } = new();
     public List<CompletedPr> Completed { get; init; } = new();
-    public List<string> CompletedWarnings { get; init; } = new();
+    public List<CompletedHistoryWarning> CompletedWarnings { get; init; } = new();
     public string? Me { get; init; }
     public string? MergeCheckStatus { get; init; }
     public long OrderRevision { get; init; }

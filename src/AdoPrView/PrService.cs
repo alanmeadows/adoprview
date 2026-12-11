@@ -154,7 +154,7 @@ public sealed partial class PrService
             var results = new ConcurrentBag<PrView>();
             var repoErrors = new ConcurrentBag<string>();
             var completed = new ConcurrentBag<CompletedPr>();
-            var completedWarnings = new ConcurrentBag<string>();
+            var completedWarnings = new ConcurrentBag<CompletedHistoryWarning>();
             // Error also covers enrichment failures after a successful detail read; only a failed detail read may yield to history.
             var detailFailed = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
             // The lower bound is fixed at refresh start; each projection compares against the clock when it runs.
@@ -230,7 +230,9 @@ public sealed partial class PrService
             Publish(new Snapshot { Prs = active, LastRefresh = _time.GetUtcNow(), Me = meName ?? prev.Me,
                 RepoErrors = repoErrors.ToList(), MergeCheckStatus = mergeStatus,
                 Completed = MergeCompleted(listed.Concat(moved), active),
-                CompletedWarnings = completedWarnings.Order(StringComparer.OrdinalIgnoreCase).ToList(),
+                CompletedWarnings = completedWarnings.Where(w => InRepoScope(w.Org, w.Project, w.Repo))
+                    .OrderBy(w => w.Repo, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(w => RepoRef.KeyFor(w.Org, w.Project, w.Repo), StringComparer.Ordinal).ToList(),
                 OrderRevision = prev.OrderRevision + (Interlocked.Exchange(ref _orderRequested, 0) != 0 ? 1 : 0) });
         }
         catch (Exception ex)
@@ -242,7 +244,7 @@ public sealed partial class PrService
     }
 
     async Task CompletedHistoryAsync(RepoRef repo, string meId, HashSet<string> hidden,
-        DateTimeOffset since, int limit, ConcurrentBag<CompletedPr> completed, ConcurrentBag<string> warnings)
+        DateTimeOffset since, int limit, ConcurrentBag<CompletedPr> completed, ConcurrentBag<CompletedHistoryWarning> warnings)
     {
         var skip = 0;
         try
@@ -281,7 +283,8 @@ public sealed partial class PrService
                 if (skip == limit)
                 {
                     // ADO does not guarantee closed-date order or report a total for this query.
-                    warnings.Add(FormattableString.Invariant($"{repo.Repo}: Checked {limit} completions in this repository; some PRs may be missing."));
+                    warnings.Add(new(repo.Org, repo.Project, repo.Repo,
+                        FormattableString.Invariant($"Checked {limit} completions in this repository; some PRs may be missing.")));
                     return;
                 }
             }
@@ -289,7 +292,7 @@ public sealed partial class PrService
         catch (Exception ex)
         {
             var status = skip == 0 ? "unavailable" : "incomplete";
-            warnings.Add($"{repo.Repo}: Completed history {status}: {ex.Message}");
+            warnings.Add(new(repo.Org, repo.Project, repo.Repo, $"Completed history {status}: {ex.Message}"));
         }
     }
 
@@ -301,7 +304,7 @@ public sealed partial class PrService
 
     bool InRepoScope(string org, string project, string repo)
     {
-        var repoKey = $"{org}/{project}/{repo}".ToLowerInvariant();
+        var repoKey = RepoRef.KeyFor(org, project, repo);
         return _store.Current.Repos.Any(r => r.Key == repoKey);
     }
 
