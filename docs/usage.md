@@ -238,8 +238,9 @@ for analysis.
 
 Go runs without the Git fetch credentials, your `GOFLAGS`, toolchain downloads,
 or remote dependency downloads. It uses installed Go's cgo default and finds
-compilers on that host's PATH. If cgo is disabled and the packages need it, the
-app reports validation unavailable instead of ranking a check that skips them.
+compilers on that host's PATH. If cgo is disabled and a package needs it, even
+through a dependency used only by tests, the app reports validation unavailable
+instead of ranking a check that skips it.
 Go uses vendored dependencies or reads the
 default Go download cache (`~/go/pkg/mod/cache/download`) as a local file
 proxy, writing only to disposable Go caches. Uncached dependencies, external

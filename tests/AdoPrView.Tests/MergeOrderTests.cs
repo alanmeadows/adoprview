@@ -161,8 +161,83 @@ internal static class MergeOrderTests
             }
             finally { MergeOrderGit.DeleteOwnedDirectory(root); }
         });
-        if (Environment.GetEnvironmentVariable("ADOPRVIEW_MERGE_ORDER_REAL_GO") is { } distro && distro != "windows-native")
-            await test("merge order WSL cancellation reaps a descendant even in a separate process group", () => WslCancellationAsync(distro));
+        if (Environment.GetEnvironmentVariable("ADOPRVIEW_MERGE_ORDER_REAL_GO") is { } backend)
+        {
+            await test("merge order detects cgo in test-only dependencies but not ordinary standard-library tests",
+                () => TestOnlyCgoAsync(backend));
+            if (backend != "windows-native")
+                await test("merge order WSL cancellation reaps a descendant even in a separate process group", () => WslCancellationAsync(backend));
+        }
+    }
+
+    static async Task TestOnlyCgoAsync(string backend)
+    {
+        var root = Directory.CreateTempSubdirectory("adoprview-merge-order-test-cgo-").FullName;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(75));
+        var ct = limit.Token;
+        var host = backend == "windows-native" ? (backend, (string?)null) : ("wsl", backend);
+        var fixture = Directory.CreateDirectory(Path.Combine(root, "fixture")).FullName;
+        var work = Path.Combine(root, "validator");
+        var git = new MergeOrderGit(fixture);
+        try
+        {
+            async Task<string> Git(params string[] args)
+            {
+                var result = await git.RunAsync(args, ct);
+                Check(result.ExitCode == 0, string.Join(" ", args) + ": " + result.Error);
+                return result.Text;
+            }
+            async Task<string> Commit(string name)
+            {
+                await Git("add", ".");
+                await Git("commit", "-m", name);
+                return await Git("rev-parse", "HEAD");
+            }
+            await Git("init", "--template=", "--initial-branch=main", "--object-format=sha1");
+            File.WriteAllText(Path.Combine(fixture, "go.mod"), """
+                module synthetic.example/test-only
+
+                go 1.20
+
+                require synthetic.example/helper v0.0.0
+                replace synthetic.example/helper => ./testdata/helper
+                """);
+            File.WriteAllText(Path.Combine(fixture, "fixture.go"), "package fixture\n");
+            var helper = Directory.CreateDirectory(Path.Combine(fixture, "testdata", "helper")).FullName;
+            File.WriteAllText(Path.Combine(helper, "go.mod"), "module synthetic.example/helper\n\ngo 1.20\n");
+            File.WriteAllText(Path.Combine(helper, "native.go"), "package helper\n\nimport \"C\"\n\nfunc Value() int { return int(C.int(7)) }\n");
+            File.WriteAllText(Path.Combine(helper, "fallback.go"), "//go:build !cgo\n\npackage helper\n\nfunc Value() int { return 7 }\n");
+            var test = Path.Combine(fixture, "fixture_test.go");
+            File.WriteAllText(test, "package fixture_test\n\nimport (\"net\"; \"testing\")\n\nfunc TestNet(t *testing.T) { if net.IPv4len != 4 { t.Fatal(\"IPv4\") } }\n");
+            var standard = await Commit("standard-library test dependencies");
+            File.WriteAllText(test,
+                "package fixture_test\n\nimport (\"testing\"; \"synthetic.example/helper\")\n\nfunc TestValue(t *testing.T) { if helper.Value() != 7 { t.Fatal(\"value\") } }\n");
+            var testOnly = await Commit("test-only cgo dependency");
+            var validator = new MergeOrderLocal(git, work, host);
+            var ready = await validator.PrepareAsync(ct);
+            Check(ready.Status == "passed", ready.Detail);
+            var go = new MergeOrderGo(host);
+            async Task<MergeOrderCommand> Probe(string commit, string dir)
+            {
+                var modules = await git.ExportTreeAsync(commit, Path.Combine(work, dir), ct);
+                Check(modules.SequenceEqual(["go.mod"]), "The helper must only be analyzed as a dependency");
+                var result = await go.ListCgoPackagesAsync(work, dir, ct);
+                Check(result.ExitCode == 0 && !result.Overflow, "Could not probe the fixture: " + result.Error);
+                return result;
+            }
+            Check((await Probe(standard, "standard")).Text == "", "Standard-library test dependencies triggered cgo validation");
+            var cgoDefault = await go.RunAsync(work, ["env", "CGO_ENABLED"], ct);
+            Check(cgoDefault.ExitCode == 0 && cgoDefault.Text is "0" or "1", "Could not read the Go cgo default: " + cgoDefault.Error);
+            if (cgoDefault.Text == "0")
+            {
+                var result = await validator.CheckAsync(testOnly, ct);
+                Check(result.Status == "unavailable" && result.Detail.Contains("C compiler", StringComparison.Ordinal),
+                    $"A test-only cgo dependency earned a rank with cgo disabled: {result.Status}: {result.Detail}");
+            }
+            Check((await Probe(testOnly, "with-test-dependency")).Text.Contains("cgo", StringComparison.Ordinal),
+                "The probe missed the test-only dependency with cgo and a !cgo fallback");
+        }
+        finally { await MergeOrderGit.DeleteOwnedDirectoryAsync(root); }
     }
 
     static async Task WslCancellationAsync(string distro)

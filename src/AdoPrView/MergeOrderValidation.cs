@@ -85,8 +85,7 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
                 if (!_cgoEnabled)
                 {
                     // Discover files Go would include with cgo, without compiling anything or altering the vet environment.
-                    var cgo = await _go.RunAsync(trial, ["-C", dir, "list", "-deps",
-                        "-f", "{{if and (not .Standard) .CgoFiles}}cgo{{end}}", "./..."], token, probeCgo: true);
+                    var cgo = await _go.ListCgoPackagesAsync(trial, dir, token);
                     if (cgo.ExitCode == MergeOrderGo.TimedOut) return Failure(cgo);
                     if (cgo.ExitCode != 0 || cgo.Overflow)
                         return Unavailable($"Could not determine whether cgo is needed on {_go.Label} with offline dependencies.");
@@ -176,6 +175,10 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
     internal static string? FindWindowsGo(string? searchPath) =>
         WindowsPath(searchPath).Select(directory => Path.Combine(directory, "go.exe")).FirstOrDefault(File.Exists) is { } go
             ? Path.GetFullPath(go) : null;
+
+    internal Task<MergeOrderCommand> ListCgoPackagesAsync(string directory, string module, CancellationToken ct) =>
+        RunAsync(directory, ["-C", module, "list", "-deps", "-test",
+            "-f", "{{if and (not .Standard) .CgoFiles}}cgo{{end}}", "./..."], ct, probeCgo: true);
 
     internal Task<MergeOrderCommand> RunAsync(string directory, string[] args, CancellationToken ct, bool probeCgo = false)
     {
