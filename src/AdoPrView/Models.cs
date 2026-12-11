@@ -27,6 +27,8 @@ public sealed record ReviewVoteResult(bool Confirmed, bool AlreadyApproved, stri
 
 public sealed record AgencyView(string State, int? Iteration, int? CurrentIteration, string Detail);
 
+internal enum MergeFreshness { Unverified, Earlier, Current }
+
 public sealed class PrView
 {
     public required string Key { get; init; }
@@ -54,27 +56,32 @@ public sealed class PrView
     public string Description { get; init; } = "";
     public string MergeStatus { get; set; } = "";
     public string? MergeFailure { get; set; }
-    public bool MergeStale { get; set; }
-    public string? LastMergeTargetCommit { get; set; }
+    internal string? LastMergeSourceCommit { get; set; }
+    internal string? LastMergeTargetCommit { get; set; }
+    internal string? CurrentSourceCommit { get; set; }
+    internal string? MergeEvaluationId { get; set; }
     public string? CurrentTargetCommit { get; set; }
     public string? MergeOrderSourceCommit { get; init; }
     public int? MergeOrderIteration { get; init; }
     public string TargetRef { get; init; } = "";
     public string? MergeCheckError { get; set; }
     public DateTimeOffset? MergeRecheckRequestedAt { get; set; }
-    // Compatibility field: observed ADO queued status, not client request state.
+    public bool MergeRecheckAwaitingEvidence { get; set; }
+    // Observed ADO queued status, not client request state.
     public bool MergeRecheckPending { get; set; }
     public string? MergeRecheckError { get; set; }
     // Last failed re-check, kept so retry guidance can follow watch-list changes.
     internal string? MergeRecheckFailure { get; set; }
     internal DateTimeOffset MergeRecheckRetryAt { get; set; }
+    internal bool MergeRecheckLimitReached { get; set; }
+    internal bool MergeRecheckRetryEligible { get; set; }
     public string? AutoCompleteBy { get; init; }
     public string? MergeStrategy { get; init; }
     public Lane Lane { get; set; }
-    public List<string> Blockers { get; } = new();
-    public List<string> Waiting { get; } = new();
-    public List<string> HumanActions { get; } = new();   // reviews | pop | autocomplete | publish
-    public Dictionary<string, Gate> Gates { get; } = new();
+    public List<string> Blockers { get; private set; } = new();
+    public List<string> Waiting { get; private set; } = new();
+    public List<string> HumanActions { get; private set; } = new();   // reviews | pop | autocomplete | publish
+    public Dictionary<string, Gate> Gates { get; private set; } = new();
     public List<PolicyView> Policies { get; } = new();
     public List<FailedBuild> FailedBuilds { get; } = new();
     public List<ThreadView> Threads { get; } = new();
@@ -83,6 +90,16 @@ public sealed class PrView
     public string? Error { get; set; }
     // Set only when an obtained ADO response says completed; never inferred from disappearance.
     internal DateTimeOffset? CompletedAt { get; set; }
+
+    internal PrView CopyForMergeCheck()
+    {
+        var copy = (PrView)MemberwiseClone();
+        copy.Blockers = [];
+        copy.Waiting = [];
+        copy.HumanActions = [];
+        copy.Gates = [];
+        return copy;
+    }
 }
 
 // Read-only history row: deliberately not a PrView, so actions and Find never see it.

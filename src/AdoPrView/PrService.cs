@@ -28,7 +28,6 @@ public sealed partial class PrService
     static (string, string, int) BuildKey(string org, string project, int buildId) => (org.ToLowerInvariant(), project.ToLowerInvariant(), buildId);
     readonly object _snapGate = new();
     Snapshot _snapshot = new();
-    DateTimeOffset _lastMergeCheck = DateTimeOffset.MinValue;
     int _orderRequested;
     int _forceMergeRequested;
 
@@ -217,21 +216,23 @@ public sealed partial class PrService
 
             var prs = Sort(results);
             MarkWatched(prs);
-            var mergeStatus = await RecheckMergesAsync(prs, heads, repoErrors, Interlocked.Exchange(ref _forceMergeRequested, 0) != 0);
+            var mergeChecks = PlanMergeChecks(prs, Interlocked.Exchange(ref _forceMergeRequested, 0) != 0);
             // Settings may change while reads are in flight: every candidate must still be in a current repository.
             var listed = completed.Where(c => InRepoScope(c.Org, c.Project, c.Repo)).ToList();
             var listedKeys = listed.Select(c => c.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
             // A dated completion outranks an active projection whose detail read failed, never an obtained active detail.
             var active = Sort(prs.Where(p => p.IsActive && !(detailFailed.ContainsKey(p.Key) && listedKeys.Contains(p.Key))));
-            // Only an obtained detail/re-check that says completed moves a watched PR into history.
+            // Only obtained detail that says completed moves a PR into history.
             var now = _time.GetUtcNow();
             var moved = prs.Where(p => !p.IsActive).Select(p => ToCompleted(p, since, now)).OfType<CompletedPr>().ToList();
 
             Publish(new Snapshot { Prs = active, LastRefresh = _time.GetUtcNow(), Me = meName ?? prev.Me,
-                RepoErrors = repoErrors.ToList(), MergeCheckStatus = mergeStatus,
+                RepoErrors = repoErrors.ToList(), MergeCheckStatus = MergeCheckSummary(active, mergeChecks.Count),
                 Completed = MergeCompleted(listed.Concat(moved), active),
                 CompletedWarnings = completedWarnings.Order(StringComparer.OrdinalIgnoreCase).ToList(),
                 OrderRevision = prev.OrderRevision + (Interlocked.Exchange(ref _orderRequested, 0) != 0 ? 1 : 0) });
+            prev = Current;
+            await RunMergeChecksAsync(mergeChecks);
         }
         catch (Exception ex)
         {
@@ -334,14 +335,14 @@ public sealed partial class PrService
         return updated;
     }
 
-    void ReplaceOne(PrView updated)
+    void ReplaceOne(PrView updated, int scheduledMergeChecks = 0)
     {
         var current = Current;
         var list = Sort(current.Prs.Select(p => p.Key == updated.Key ? updated : p).Where(p => p.IsActive));
         var now = _time.GetUtcNow();
         var moved = ToCompleted(updated, now - CompletedWindow, now);
         Publish(new Snapshot { Prs = list, LastRefresh = current.LastRefresh, Refreshing = current.Refreshing,
-            Me = current.Me, RepoErrors = current.RepoErrors, MergeCheckStatus = current.MergeCheckStatus, OrderRevision = current.OrderRevision,
+            Me = current.Me, RepoErrors = current.RepoErrors, MergeCheckStatus = MergeCheckSummary(list, scheduledMergeChecks), OrderRevision = current.OrderRevision,
             Completed = moved is null ? current.Completed : MergeCompleted(current.Completed.Append(moved), list),
             CompletedWarnings = current.CompletedWarnings });
     }
@@ -444,12 +445,6 @@ public sealed partial class PrService
         var threadsT = _ado.GetAsync($"{prBase}/threads?api-version=7.1");
         var itersT = _ado.GetAsync($"{prBase}/iterations?api-version=7.1");
         var targetRef = S(pr["targetRefName"]);
-        var headT = TargetHeadAsync(repo, api, repoId, targetRef, heads);
-        await Task.WhenAll(evalsT, threadsT, itersT);
-        string? head = null;
-        string? headError = null;
-        try { head = await headT; } catch (Exception ex) { headError = "Cannot verify merge target: " + ex.Message; }
-
         var createdBy = pr["createdBy"];
         var iterations = await itersT;
         var latestIteration = Arr(iterations["value"]).MaxBy(i => I(i["id"]));
@@ -477,17 +472,13 @@ public sealed partial class PrService
             Created = D(pr["creationDate"]),
             Updated = D(pr["creationDate"]),
             Description = S(pr["description"]),
-            MergeStatus = S(pr["mergeStatus"]),
-            MergeFailure = pr["mergeFailureMessage"] is null ? null : S(pr["mergeFailureMessage"]),
-            LastMergeTargetCommit = S(pr["lastMergeTargetCommit"]?["commitId"]),
-            CurrentTargetCommit = head,
-            MergeCheckError = headError,
             AutoCompleteBy = AutoCompleteBy(pr),
             MergeStrategy = S(pr["completionOptions"]?["mergeStrategy"]),
         };
-        SetMergeStaleness(view);
+        ReadMergeFields(view, pr);
         MarkWatched([view]);
 
+        await Task.WhenAll(evalsT, threadsT, ReadMergeHeadsAsync(view, pr, heads));
         foreach (var r in Arr(pr["reviewers"]))
             view.Reviewers.Add(new ReviewerView(S(r["displayName"]), I(r["vote"]) ?? 0, B(r["isRequired"]), B(r["isContainer"]), S(r["id"])));
 
@@ -498,13 +489,13 @@ public sealed partial class PrService
         return view;
     }
 
-    async Task<string> GetHeadAsync(string api, string repoId, string targetRef)
+    async Task<string> GetHeadAsync(string api, string repoId, string branchRef)
     {
-        if (!targetRef.StartsWith("refs/heads/", StringComparison.Ordinal))
-            throw new AdoException("PR has no valid target branch.");
-        var j = await _ado.GetAsync($"{api}git/repositories/{Esc(repoId)}/refs?filter={Esc(targetRef["refs/".Length..])}&api-version=7.1");
-        var head = Arr(j["value"]).Where(r => S(r["name"]) == targetRef).Select(r => S(r["objectId"])).FirstOrDefault();
-        return !string.IsNullOrWhiteSpace(head) && head.Any(c => c != '0') ? head : throw new AdoException($"Target branch {Branch(targetRef)} was not returned by ADO.");
+        if (!branchRef.StartsWith("refs/heads/", StringComparison.Ordinal) || branchRef.Length == "refs/heads/".Length)
+            throw new AdoException("PR has no valid branch ref.");
+        var j = await _ado.GetAsync($"{api}git/repositories/{Esc(repoId)}/refs?filter={Esc(branchRef["refs/".Length..])}&api-version=7.1");
+        var head = Arr(j["value"]).FirstOrDefault(r => S(r["name"]) == branchRef);
+        return MergeCommit(S(head?["objectId"])) ?? throw new AdoException($"Branch {Branch(branchRef)} was not returned with a valid commit by ADO.");
     }
 
     static string PolicyKind(string typeId, string typeName, string statusName)
@@ -725,24 +716,15 @@ public sealed partial class PrService
             v.Lane = Lane.Waiting;
             return;
         }
-        // Merge
-        switch (v.MergeStatus)
-        {
-            case "conflicts": v.Blockers.Add($"Merge conflicts with {v.TargetBranch}"); v.Gates["merge"] = new("fail", "Conflicts", $"Conflicts with {v.TargetBranch}"); break;
-            case "failure": v.Blockers.Add("Merge failed: " + (v.MergeFailure ?? "unknown")); v.Gates["merge"] = new("fail", "Failed", v.MergeFailure); break;
-            case "rejectedByPolicy": v.Blockers.Add("Merge rejected by policy"); v.Gates["merge"] = new("fail", "Rejected"); break;
-            case "succeeded":
-                v.Gates["merge"] = v.MergeRecheckError is not null ? new("warn", "Retry needed")
-                    : v.MergeCheckError is not null ? new("warn", "Unverified")
-                    : v.MergeStale ? new("warn", "Stale", $"{v.TargetBranch} moved or the preview target is missing; " +
-                        (v.IsMine || v.IsWatched ? "awaiting scheduled re-check" : "use Re-check merge to refresh it"))
-                    : new("ok", "Clean");
-                break;
-            case "queued": v.Gates["merge"] = new("pending", "Queued", "ADO reports a queued merge evaluation; human actions can proceed."); break;
-            default: v.Gates["merge"] = new("warn", "Unknown", "ADO has not reported a completed merge preview."); break;
-        }
-        var mergeErrors = new[] { v.Gates["merge"].Detail, v.MergeCheckError, v.MergeRecheckError }.Where(s => !string.IsNullOrEmpty(s));
-        v.Gates["merge"] = v.Gates["merge"] with { Detail = string.Join("; ", mergeErrors) };
+        var merge = MergeGate(v);
+        if (merge.State == "fail")
+            v.Blockers.Add(v.MergeStatus switch
+            {
+                "conflicts" => $"Merge conflicts with {v.TargetBranch}",
+                "failure" => "Merge failed: " + (v.MergeFailure ?? "unknown"),
+                _ => "Merge rejected by policy",
+            });
+        v.Gates["merge"] = merge;
 
         var blocking = v.Policies.Where(p => p.IsBlocking).ToList();
 
@@ -835,7 +817,7 @@ public sealed partial class PrService
         if (v.IsDraft) v.HumanActions.Add("publish");
 
         if (v.Blockers.Count == 0 && v.Waiting.Count == 0 && v.HumanActions.Count == 0 &&
-            v.Gates["merge"].State is "pending" or "warn")
+            merge.State is "pending" or "warn" or "na")
             v.Waiting.Add("Merge preview is pending or unverified");
         // Nothing remains for a person or automation: only Azure DevOps completion is outstanding.
         if (v.Blockers.Count == 0 && v.Waiting.Count == 0 && v.HumanActions.Count == 0)
@@ -1131,7 +1113,7 @@ public sealed partial class PrService
         sb.AppendLine($"- Repository: {pr.Org}/{pr.Project}/{pr.Repo}");
         sb.AppendLine($"- Branch: {pr.SourceBranch} → {pr.TargetBranch}");
         sb.AppendLine($"- Author: {pr.Author.Name}{(pr.IsDraft ? " (draft)" : "")}");
-        sb.AppendLine($"- Merge status: {pr.MergeStatus}{(pr.MergeStale ? " (stale — target moved)" : "")}");
+        sb.AppendLine($"- Merge preview: {MergeGate(pr).Label} (ADO reported {pr.MergeStatus})");
         sb.AppendLine($"- Auto-complete: {(pr.AutoCompleteBy is null ? "not set" : "set by " + pr.AutoCompleteBy)}");
         if (pr.Agency is { State: not "na" }) sb.AppendLine($"- {BotName(_store.Current.ReviewBot)}: {pr.Agency.State} — {pr.Agency.Detail}");
         sb.AppendLine();

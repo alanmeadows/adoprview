@@ -65,6 +65,8 @@ PrView Pr(string repo = "sample-repo", string org = "contoso", string project = 
     Org = org, Project = project, ProjectId = "project-id", Repo = repo, RepoId = "repo-id",
     Author = new("Offline", null, null), IsMine = mine,
     MergeStatus = mergeStatus, AutoCompleteBy = autoCompleteBy, IsDraft = draft, IsHidden = hidden, IsActive = active,
+    CurrentSourceCommit = new string('a', 40), LastMergeSourceCommit = new string('a', 40),
+    CurrentTargetCommit = new string('b', 40), LastMergeTargetCommit = new string('b', 40),
     Agency = new("clean", 1, 1, "Clean offline review"),
 };
 PolicyView Policy(string kind, string status, bool automaticReview = false, string? description = null, bool blocking = true, bool requiresLatestApproval = false) =>
@@ -105,7 +107,7 @@ foreach (var (status, label) in new[] { ("failure", "Failed"), ("rejectedByPolic
     {
         var pr = Pr(mergeStatus: status, autoCompleteBy: null);
         pr.MergeRecheckPending = true;
-        pr.MergeStale = true;
+        if (status != "conflicts") pr.LastMergeTargetCommit = new string('c', 40);
         pr.MergeFailure = "Offline failure";
         PrService.Classify(pr);
         Check(pr.Lane == Lane.Blocked && pr.Waiting.Count == 0 && pr.Gates["merge"].Label == label,
@@ -116,11 +118,11 @@ foreach (var (status, label) in new[] { ("failure", "Failed"), ("rejectedByPolic
 await Test("merge classifier retains stale warning without hiding human-only actions", () =>
 {
     var pr = Pr(autoCompleteBy: null);
-    pr.MergeStale = true;
+    pr.LastMergeTargetCommit = new string('c', 40);
     pr.Policies.Add(Policy("pop", "rejected"));
     PrService.Classify(pr);
-    Check(pr.Lane == Lane.NeedsHuman && pr.Waiting.Count == 0 && pr.Gates["merge"].Label == "Stale" &&
-        pr.Gates["merge"].State == "warn" && pr.HumanActions.Count == 2, "Stale preview was treated as clean or running");
+    Check(pr.Lane == Lane.NeedsHuman && pr.Waiting.Count == 0 && pr.Gates["merge"].Label == "Previous result" &&
+        pr.Gates["merge"].State == "na" && pr.HumanActions.Count == 2, "Earlier preview was treated as clean or running");
     return Task.CompletedTask;
 });
 

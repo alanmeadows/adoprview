@@ -104,9 +104,9 @@ extra model deployment is needed.
 
 <img src="docs/images/merge-auto.png" width="480" alt="The expanded Status and Merge cards with Re-check merge and Set auto-complete buttons">
 
-- **Merge re-checks:** ADO's merge preview goes stale when the target branch
-  moves. The app periodically asks ADO to recompute it, and **Re-check merge**
-  does it on demand. It never merges or pushes.
+- **Merge re-checks:** A preview is current only when it matches both branch
+  heads. The app prioritizes re-checking earlier conflicts on monitored PRs,
+  and **Re-check merge** requests an evaluation on demand. It never merges or pushes.
 - **Auto** asks Azure DevOps to complete the PR when its policies allow; it does
   not approve the PR or bypass checks. Once set, it turns into a grey check
   that you can click to cancel.
