@@ -181,7 +181,13 @@ foreach (var status in new[] { "queued", "running", "rejected" })
         return Task.CompletedTask;
     });
 
-foreach (var description in new[] { "Owner approval: Missing Approvals", "Latest iteration sign-off - Waiting on reviewer(s) to approve on latest iteration.", "Latest iteration sign-off - Additional human sign-off is required on the latest iteration." })
+foreach (var description in new[]
+{
+    "Owner approval: Missing Approvals",
+    "Ownership Enforcer: Owner approval is stale. Please review recent updates and reapprove.",
+    "Latest iteration sign-off - Waiting on reviewer(s) to approve on latest iteration.",
+    "Latest iteration sign-off - Additional human sign-off is required on the latest iteration.",
+})
     foreach (var status in new[] { "queued", "running", "rejected" })
         await Test("review enforcement " + status + " awaiting approval is human: " + description, () =>
         {

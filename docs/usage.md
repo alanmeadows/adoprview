@@ -122,7 +122,9 @@ each lane. Click a counter to filter by it.
   that is two kinds of work, which can appear together on one PR:
   - **A reviewer's approval is still needed.** **Approve** records your own
     reviewer vote. Other required reviewers may still need to approve, including
-    on watched PRs. An optional provider uses the **+1** button instead.
+    on watched PRs. A stale owner approval also needs a reviewer to act, even if
+    Azure DevOps shows the policy as queued. An optional provider uses the
+    **+1** button instead.
   - **Your finishing actions:** **PoP** (Proof of Presence), **Auto**
     (set auto-complete) and/or **Publish** (a draft), alone or alongside +1
     when a review is also still needed. These are amber on your own PRs; on
