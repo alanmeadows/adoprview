@@ -10,6 +10,7 @@ namespace AdoPrView;
 internal sealed record ExplainRevision(string Key, int Id, string Title, string Repo, string SourceCommit, string BaseCommit, int Iteration,
     string TargetCommit = "", string SourceRef = "", string TargetRef = "");
 internal sealed record ExplainChange(int Index, string Path, string? OriginalPath, string Kind, bool Folder);
+internal sealed record PinnedPr(ExplainRevision Revision, string Strategy, bool Fork);
 
 internal sealed class ExplainContext : IDisposable
 {
@@ -69,15 +70,18 @@ internal sealed class ExplainContext : IDisposable
         return Commit(head, "objectId");
     }
 
+    static bool IsFork(JsonNode fresh, PrView pr)
+    {
+        var fork = S(fresh["forkSource"]?["repository"]?["id"]);
+        return fresh["forkSource"] is not null && !fork.Equals(pr.RepoId, StringComparison.OrdinalIgnoreCase);
+    }
+
     static void CheckIdentity(JsonNode fresh, PrView pr)
     {
         if (fresh["pullRequestId"]?.GetValue<int>() != pr.Id ||
             !S(fresh["repository"]?["id"]).Equals(pr.RepoId, StringComparison.OrdinalIgnoreCase) ||
             !S(fresh["repository"]?["project"]?["id"]).Equals(pr.ProjectId, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("ADO did not confirm the selected PR identity.");
-        var fork = S(fresh["forkSource"]?["repository"]?["id"]);
-        if (fork.Length != 0 && !fork.Equals(pr.RepoId, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Explaining a cross-repository fork is not supported yet; no source content was read.");
     }
 
     static void CheckVideoEligibility(JsonNode fresh, bool requireActive, bool ignoreDrafts)
@@ -88,17 +92,25 @@ internal sealed class ExplainContext : IDisposable
             throw new InvalidOperationException("This PR is a draft or its draft state is unknown. Refresh before continuing.");
     }
 
-    public static async Task<ExplainContext> CaptureAsync(AdoClient ado, PrView pr, CancellationToken ct,
-        bool requireActive = false, Func<bool>? ignoreDrafts = null)
+    static string RepoApi(PrView pr)
     {
         if (!Regex.IsMatch(pr.Org, @"\A[a-zA-Z0-9][a-zA-Z0-9-]{0,49}\z") ||
             !Guid.TryParse(pr.ProjectId, out _) || !Guid.TryParse(pr.RepoId, out _) || pr.Id <= 0)
             throw new ArgumentException("The selected PR has no verified ADO repository identity.");
-        var repoApi = $"https://dev.azure.com/{pr.Org}/{pr.ProjectId}/_apis/git/repositories/{pr.RepoId}";
+        return $"https://dev.azure.com/{pr.Org}/{pr.ProjectId}/_apis/git/repositories/{pr.RepoId}";
+    }
+
+    internal static async Task<PinnedPr> ReadPinAsync(AdoClient ado, PrView pr, CancellationToken ct,
+        bool requireActive, bool ignoreDrafts, bool allowFork = false, bool verifyPreviewSource = true)
+    {
+        var repoApi = RepoApi(pr);
         var prApi = repoApi + "/pullrequests/" + pr.Id;
         var fresh = await ado.GetAsync(prApi + "?api-version=7.1", ct);
         CheckIdentity(fresh, pr);
-        CheckVideoEligibility(fresh, requireActive, ignoreDrafts?.Invoke() == true);
+        var fork = IsFork(fresh, pr);
+        if (fork && !allowFork)
+            throw new InvalidOperationException("Explaining a cross-repository fork is not supported yet; no source content was read.");
+        CheckVideoEligibility(fresh, requireActive, ignoreDrafts);
         var sourceRef = S(fresh["sourceRefName"]);
         var targetRef = S(fresh["targetRefName"]);
         if (!sourceRef.StartsWith("refs/heads/", StringComparison.Ordinal) || !targetRef.StartsWith("refs/heads/", StringComparison.Ordinal))
@@ -110,19 +122,30 @@ internal sealed class ExplainContext : IDisposable
         if (id <= 0) throw new InvalidDataException("ADO returned an invalid PR iteration.");
         var source = Commit(latest["sourceRefCommit"]);
         var common = Commit(latest["commonRefCommit"]);
-        if (fresh["lastMergeSourceCommit"] is { } preview && Commit(preview) != source)
+        if (verifyPreviewSource && fresh["lastMergeSourceCommit"] is { } preview && Commit(preview) != source)
             throw new InvalidOperationException("The PR changed while ADO was updating its preview. Refresh and retry.");
         string target;
         if (S(fresh["status"]) == "active")
         {
-            var sourceHead = BranchHeadAsync(ado, repoApi, sourceRef, ct);
             var targetHead = BranchHeadAsync(ado, repoApi, targetRef, ct);
+            var sourceHead = fork ? Task.FromResult(source) : BranchHeadAsync(ado, repoApi, sourceRef, ct);
             await Task.WhenAll(sourceHead, targetHead);
             if (await sourceHead != source)
                 throw new InvalidOperationException("The PR source branch changed during capture. Refresh and retry.");
             target = await targetHead;
         }
         else target = Commit(fresh["lastMergeTargetCommit"] ?? latest["targetRefCommit"]);
+        return new(new(pr.Key, pr.Id, S(fresh["title"]), pr.Repo, source, common, id, target, sourceRef, targetRef),
+            S(fresh["completionOptions"]?["mergeStrategy"]), fork);
+    }
+
+    public static async Task<ExplainContext> CaptureAsync(AdoClient ado, PrView pr, CancellationToken ct,
+        bool requireActive = false, Func<bool>? ignoreDrafts = null)
+    {
+        var repoApi = RepoApi(pr);
+        var prApi = repoApi + "/pullrequests/" + pr.Id;
+        var revision = (await ReadPinAsync(ado, pr, ct, requireActive, ignoreDrafts?.Invoke() == true)).Revision;
+        var id = revision.Iteration;
         var changes = new List<ExplainChange>();
         var skip = 0;
         bool more;
@@ -151,10 +174,7 @@ internal sealed class ExplainContext : IDisposable
             more = next > 0 || entries.Count > remaining;
             skip = next;
         } while (more && changes.Count < MaxChanges);
-        var context = new ExplainContext(ado, pr, repoApi,
-            new(pr.Key, pr.Id, S(fresh["title"]), pr.Repo, source, common, id,
-                target, sourceRef, targetRef),
-            changes, more, requireActive, ignoreDrafts);
+        var context = new ExplainContext(ado, pr, repoApi, revision, changes, more, requireActive, ignoreDrafts);
         try { await context.VerifyAsync(ct); return context; }
         catch { context.Dispose(); throw; }
     }
@@ -175,6 +195,8 @@ internal sealed class ExplainContext : IDisposable
         var prApi = repoApi + "/pullrequests/" + pr.Id;
         var fresh = await ado.GetAsync(prApi + "?api-version=7.1", ct);
         CheckIdentity(fresh, pr);
+        if (IsFork(fresh, pr))
+            throw new InvalidOperationException("Explaining a cross-repository fork is not supported yet; no source content was read.");
         CheckVideoEligibility(fresh, requireActive, ignoreDrafts?.Invoke() == true);
         var iterations = await ado.GetAsync(prApi + "/iterations?api-version=7.1", ct);
         var iteration = (iterations["value"] as JsonArray)?.OrderByDescending(n => n?["id"]?.GetValue<int>()).FirstOrDefault()

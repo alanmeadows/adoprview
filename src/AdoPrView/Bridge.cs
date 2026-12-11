@@ -12,7 +12,8 @@ public sealed class Bridge(PrService prs, SettingsStore store, Func<string, Task
     Func<string, Task<object>>? popAction = null, Func<string, JsonObject, Task<object>>? explainAction = null,
     Action<string>? themeChanged = null, Func<string, JsonObject, Task<object>>? videoAction = null,
     Func<string, JsonObject, Task<object>>? investigationAction = null, Action<string>? openBrowser = null,
-    Action<long>? copilotAcknowledged = null, Func<string, JsonObject, Task<object>>? updateAction = null)
+    Action<long>? copilotAcknowledged = null, Func<string, JsonObject, Task<object>>? updateAction = null,
+    Func<string, JsonObject, Task<object>>? mergeOrderAction = null)
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -26,6 +27,8 @@ public sealed class Bridge(PrService prs, SettingsStore store, Func<string, Task
     public Task PushCopilotRunAsync(object run, long? deliveryId = null) => post(JsonSerializer.Serialize(new { @event = "copilotRun", data = run, deliveryId }, Json));
     public Task PushExplanationAsync(object state) => post(JsonSerializer.Serialize(new { @event = "explanation", data = state }, Json));
     public Task PushInvestigationAsync(object state) => post(JsonSerializer.Serialize(new { @event = "investigation", data = state }, Json));
+    internal Task PushMergeOrderProgressAsync(MergeOrderProgress state) =>
+        post(JsonSerializer.Serialize(new { @event = "mergeOrderProgress", data = state }, Json));
     public Task PushVideoAsync(object state) => post(JsonSerializer.Serialize(new { @event = "prVideo", data = state }, Json));
     public Task PushUpdateAsync(object state) => post(JsonSerializer.Serialize(new { @event = "update", data = state }, Json));
     public Task PushSpeechSetupAsync(int epoch, string message) => post(JsonSerializer.Serialize(new
@@ -149,6 +152,10 @@ public sealed class Bridge(PrService prs, SettingsStore store, Func<string, Task
             case "postLensFindings":
                 if (investigationAction is null) throw new InvalidOperationException("The native PR investigation service is unavailable.");
                 return await investigationAction(method, p);
+            case "analyzeMergeOrder":
+            case "cancelMergeOrder":
+                if (mergeOrderAction is null) throw new InvalidOperationException("Needs Human merge-order analysis is unavailable.");
+                return await mergeOrderAction(method, p);
             case "tiktokPr":
             case "cancelVideo":
             case "listSpeechSubscriptions":

@@ -8,6 +8,7 @@ calls used see [DESIGN.md](DESIGN.md); for building and tests see
 - [Run and settings](#run-and-settings)
 - [Lanes](#lanes)
 - [Row order, filters and refreshes](#row-order-filters-and-refreshes)
+- [Merge-order analysis](#merge-order-analysis)
 - [Row actions](#row-actions)
 - [Keys and hiding PRs](#keys-and-hiding-prs)
 - [Expanded details and diagnostics](#expanded-details-and-diagnostics)
@@ -183,6 +184,64 @@ requirement and no warnings or waits are invented.
   If a displayed PR changes lane while a lane filter is active, it stays
   accessible with its new lane label until Refresh or you change a filter;
   the header counts always reflect current status.
+
+## Merge-order analysis
+
+1. Select **Needs Human**, then **Analyze merge order**. Pick a repository and
+   target branch. The app includes only active, non-draft PRs in that lane
+   that match the current filters, not rows retained from another lane. If you
+   have more than 12 eligible PRs in the group, narrow the filters first.
+2. Choose the assumed strategy for PRs without one set in Azure DevOps.
+   Local simulation supports squash and no-fast-forward. Forks and unsupported
+   strategies are not verified.
+3. Enter the ID of a trusted local validator image, opt in to **Run isolated
+   Go vet**, and run the analysis. Git for Windows 2.38 or later and Docker
+   Desktop's local Linux engine are required.
+
+The app checks the target by itself, then checks `go vet ./...` in every
+tracked Go module in each simulated cumulative merge. Modules are checked
+independently (`GOWORK=off`), except modules under `vendor` or `testdata`.
+Only the verified prefix moves to the top, with **Merge order #N** badges.
+**Step details** explains why other PRs were left unranked. A real check
+failure is different from a conflict, an unavailable toolchain or dependency,
+or a step that ran out of time. **Clear** restores the default order. If a
+merge, refresh, or filter change invalidates the result, rerun before merging
+the next PR; old ranks are not promoted.
+
+Copilot sees only opaque candidate IDs, shared-path counts, and ancestry
+relationships. A deterministic fallback is labeled when Copilot can't
+provide a usable proposal. The app never merges a PR or changes its policy
+state. The result is best-effort evidence for the pinned commits, not a
+guarantee of the optimal order or of Azure DevOps' merge engine or policies.
+
+### Set up the local validator
+
+Build or preload a trusted `linux/amd64` image into Docker Desktop's Linux
+engine **before** running the app's analysis. Use an image your team controls
+with `/bin/sh`, GNU `tar`, `grep`, the required Go version, and any needed
+system tools (such as a C compiler for cgo). Do not declare Docker volumes.
+The image and toolchain must work as UID/GID `65532:65532`.
+
+If your modules don't vendor all dependencies, prepare a Go module cache
+from trusted, reviewed module versions outside the app. Copy it into the
+image at `/opt/merge-order/gomod`, readable by that UID, including the cache's
+`cache/download` metadata. Do not bake credentials into the image. For
+example, a team-maintained Dockerfile can use its approved Go base image and
+`COPY trusted-gomod-cache/ /opt/merge-order/gomod/`, with permissions set at
+build time. Getting the base image or populating the cache is a separate
+administrator/developer step; analysis never pulls images or downloads
+dependencies. To get the immutable ID after building or loading the image:
+
+```powershell
+docker --host npipe:////./pipe/dockerDesktopLinuxEngine image inspect --format '{{.Id}}' team-go-vet:local
+```
+
+The validation container has no network, no host checkout or socket mount,
+and no ADO credentials. It uses a read-only image, temporary in-container
+storage, and bounded CPU, memory and time. Go is run with `GOTOOLCHAIN=local`
+and `GOPROXY=off`; Go's automatic vendor mode remains available. Unavailable
+validation (including unsupported tree content such as symlinks and
+submodules) never yields active ranks.
 
 ## Row actions
 

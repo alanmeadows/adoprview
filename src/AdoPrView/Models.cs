@@ -57,6 +57,9 @@ public sealed class PrView
     public bool MergeStale { get; set; }
     public string? LastMergeTargetCommit { get; set; }
     public string? CurrentTargetCommit { get; set; }
+    public string? MergeOrderSourceCommit { get; init; }
+    public int? MergeOrderIteration { get; init; }
+    public string TargetRef { get; init; } = "";
     public string? MergeCheckError { get; set; }
     public DateTimeOffset? MergeRecheckRequestedAt { get; set; }
     // Compatibility field: observed ADO queued status, not client request state.

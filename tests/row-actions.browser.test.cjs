@@ -402,6 +402,144 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       return { ...p, x: menu.x, y: menu.y };
     };
 
+    await t.test('Needs Human merge order scopes, ranks, clears, and ignores late results', async () => {
+      await reset();
+      const rows = () => evaluate(`[...document.querySelectorAll('#rows > .pr')].map(p=>[p.dataset.key,p.querySelector('[data-merge-rank]')?.textContent||''])`);
+      const clickControl = async selector => { await click(await elementPoint(selector)); await frame(); };
+      try {
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderToggle').hidden`), true);
+        await evaluate(`{
+          const original=structuredClone(S.snap.prs[0]);
+          const member=(id,target='main',repoId='00000000-0000-0000-0000-000000000002')=>({...original,
+            id,key:'fixture:'+id,org:'example',project:'Demo',projectId:'00000000-0000-0000-0000-000000000001',
+            repo:'Shared Name',repoId,title:'Synthetic fixture '+id,isDraft:false,isIgnoredDraft:false,isHidden:false,
+            isActive:true,error:null,lane:'needsHuman',targetBranch:target,targetRef:'refs/heads/'+target,
+            currentTargetCommit:'a'.repeat(40),mergeOrderSourceCommit:String(id).padStart(40,'b'),
+            mergeOrderIteration:2,mergeStrategy:'',updated:'2026-01-01T00:00:00Z'});
+          setSnapshot({...S.snap,orderRevision:(S.snap.orderRevision||0)+1,
+            prs:[member(1),member(2),member(3,'next'),{...member(4,'main','00000000-0000-0000-0000-000000000003'),
+              project:'Other Demo',projectId:'00000000-0000-0000-0000-000000000004'},member(5)]});
+          window.mergeOrderRpc=window.MockHost.rpc;
+          window.MockHost.rpc=(method,p)=>{
+            if(method==='analyzeMergeOrder'){
+              window.mergeRequest=p;
+              return new Promise(resolve=>{window.mergeReply=(order)=>resolve({runId:p.runId,status:'complete',
+                planner:'fallback',order,detail:'Synthetic fixture only.',rows:p.keys.map(key=>({key,detail:'Synthetic validation'}))});});
+            }
+            if(method==='cancelMergeOrder'){window.mergeCancelled=p.runId;return Promise.resolve({cancelled:true});}
+            return window.mergeOrderRpc(method,p);
+          };
+        }`);
+        await clickControl('[data-lane="needsHuman"]');
+        await evaluate(`setSnapshot({...S.snap,prs:S.snap.prs.map(p=>p.id===5?{...p,lane:'waiting'}:p)})`);
+        await clickControl('#mergeOrderToggle');
+        assert.equal(await evaluate(`document.activeElement.id`), 'mergeOrderGroup');
+        assert.deepEqual(await evaluate(`[...document.querySelector('#mergeOrderGroup').options].map(o=>o.textContent.split(' · ')[1])`),
+          ['2 eligible PRs', '1 eligible PRs', '1 eligible PRs']);
+        assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+
+        const start = async () => {
+          await evaluate(`document.querySelector('#mergeOrderImage').value='sha256:'+'a'.repeat(64);
+            document.querySelector('#mergeOrderOptIn').checked=true;
+            document.querySelector('#mergeOrderOptIn').dispatchEvent(new Event('input',{bubbles:true}));`);
+          await clickControl('#mergeOrderStart');
+          assert.deepEqual(await evaluate('window.mergeRequest.keys'), ['fixture:1', 'fixture:2']);
+        };
+        await start();
+        const action = '[data-key="fixture:1"] .c-pr';
+        const p = await elementPoint(action);
+        await move(p.x, p.y);
+        await evaluate(`window.beforeMergeControl=document.querySelector('${action}');window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        assert.equal(await evaluate(`document.querySelector('${action}')===window.beforeMergeControl`), true);
+        assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Verified, waiting to update the table.*2 of 2 verified/);
+        assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Merge order verified; waiting to update the table/);
+        await move(10, 10); await frame();
+        assert.deepEqual(await rows(), [['fixture:2', 'Merge order #1'], ['fixture:1', 'Merge order #2'],
+          ['fixture:3', ''], ['fixture:4', ''], ['fixture:5', '']]);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Showing verified merge order.*2 of 2 verified.*Deterministic fallback/);
+        assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Verified merge order first/);
+        await evaluate(`document.querySelector('#mergeOrderClear').focus()`);
+        await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+        await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+        assert.equal(await evaluate(`document.activeElement.id`), 'mergeOrderToggle');
+        assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Row order stays fixed/);
+        assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+
+        for (const id of ['mergeOrderStrategy', 'mergeOrderGroup']) {
+          await start();
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+          await frame();
+          assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Verified merge order first/);
+          const deferred = id === 'mergeOrderGroup';
+          if (deferred) {
+            const held = await elementPoint(action);
+            await move(held.x, held.y);
+          }
+          await evaluate(`{
+            const select=document.getElementById('${id}');
+            select.focus();select.selectedIndex=1;select.dispatchEvent(new Event('change',{bubbles:true}));
+          }`);
+          assert.equal(await evaluate(`document.activeElement.id`), id);
+          assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /Row order stays fixed/);
+          assert.deepEqual(await rows(), (deferred ? [2, 1, 3, 4, 5] : [1, 2, 3, 4, 5]).map(i => [`fixture:${i}`, '']));
+          if (deferred) {
+            await move(10, 10); await frame();
+            assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+            await evaluate(`document.querySelector('#mergeOrderGroup').selectedIndex=0`);
+          }
+        }
+
+        await start();
+        await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        const changeImage = value => evaluate(`{
+          const image=document.querySelector('#mergeOrderImage');image.value=${JSON.stringify(value)};
+          image.dispatchEvent(new Event('input',{bubbles:true}));
+        }`);
+        await changeImage(` sha256:${'a'.repeat(64)} `);
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
+        const imageHold = await elementPoint(action);
+        await move(imageHold.x, imageHold.y);
+        await evaluate(`window.beforeMergeControl=document.querySelector('${action}');`);
+        await changeImage('sha256:' + 'b'.repeat(64));
+        assert.equal(await evaluate(`document.querySelector('${action}')===window.beforeMergeControl`), true);
+        assert.deepEqual(await rows(), [2, 1, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /validator image changed/);
+        assert.doesNotMatch(await evaluate(`document.querySelector('#statusline').textContent`), /Verified merge order first/);
+        await move(10, 10); await frame();
+        assert.deepEqual(await rows(), [1, 2, 3, 4, 5].map(i => [`fixture:${i}`, '']));
+
+        await start();
+        await evaluate(`{const search=document.querySelector('#search');search.value='fixture';search.dispatchEvent(new Event('input',{bubbles:true}));}`);
+        assert.equal(await evaluate('window.mergeCancelled===window.mergeRequest.runId'), true);
+        await evaluate(`window.mergeReply(['fixture:2']);`);
+        await frame();
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /filters changed/);
+
+        await start();
+        await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
+        const stillOpen = await elementPoint(action);
+        await move(stillOpen.x, stillOpen.y);
+        await evaluate(`window.beforeMergeControl=document.querySelector('${action}');
+          setSnapshot({...S.snap,prs:S.snap.prs.filter(p=>p.id!==2).map(p=>({...p,currentTargetCommit:'c'.repeat(40)}))});`);
+        assert.equal(await evaluate(`document.querySelector('${action}')===window.beforeMergeControl &&
+          document.querySelectorAll('[data-merge-rank]').length===0`), true);
+        await move(10, 10); await frame();
+        assert.deepEqual((await rows()).map(p => p[0]), ['fixture:1', 'fixture:3', 'fixture:4']);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /pinned revision changed/);
+        await clickControl('[data-lane="needsHuman"]');
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderToggle').hidden`), true);
+      } finally {
+        await evaluate(`if(window.mergeOrderRpc)window.MockHost.rpc=window.mergeOrderRpc;clearMergeOrder();MO.open=false;`);
+        await reset();
+      }
+    });
+
     await t.test('optional pipelines never become primary failed gates and keep exact secondary actions', async () => {
       const key = 'sample-service-id:101';
       for (const requiredFailed of [false, true]) {
@@ -4299,8 +4437,8 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await screenshot(theme + '-details');
         await evaluate(`openDrawer();`);
         await frame();
-        for (const selector of ['.drawer h2','.help','.field label','.field input','.field select','.btn','.btn.primary']) {
-          const ratio=await evaluate(`window.themeContrast(document.querySelector(${JSON.stringify(selector)}))`);
+        for (const selector of ['h2','.help','.field label','.field input','.field select','.btn','.btn.primary']) {
+          const ratio=await evaluate(`window.themeContrast(document.querySelector(${JSON.stringify('#drawer ' + selector)}))`);
           assert.ok(ratio>=4.5,`${theme} ${selector}: contrast ${ratio.toFixed(2)}`);
         }
         for (const selector of ['#repoUrl','#refreshSeconds','#triageInstructions']) {
@@ -4310,9 +4448,9 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
           })()`);
           assert.deepEqual(focus,{active:true,style:'solid',width:'2px'},`${theme}: form focus remains visible on ${selector}`);
         }
-        const primary = await evaluate(`(()=>{const b=document.querySelector('.btn.primary');const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2,background:getComputedStyle(b).backgroundColor};})()`);
+        const primary = await evaluate(`(()=>{const b=document.querySelector('#drawer [data-dact="addRepo"]');const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2,background:getComputedStyle(b).backgroundColor};})()`);
         await move(primary.x,primary.y); await frame();
-        const hovered = await evaluate(`({background:getComputedStyle(document.querySelector('.btn.primary')).backgroundColor,ratio:window.themeContrast(document.querySelector('.btn.primary'))})`);
+        const hovered = await evaluate(`(()=>{const b=document.querySelector('#drawer [data-dact="addRepo"]');return {background:getComputedStyle(b).backgroundColor,ratio:window.themeContrast(b)};})()`);
         assert.notEqual(hovered.background,primary.background,`${theme}: primary hover is visible`);
         assert.ok(hovered.ratio>=4.5,`${theme}: primary hover contrast ${hovered.ratio}`);
         await evaluate(`closeDrawer();`);

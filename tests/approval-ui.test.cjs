@@ -8,6 +8,7 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'AdoPrView', 'w
 const themeSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'AdoPrView', 'wwwroot', 'theme.js'), 'utf8');
 const investigationSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'AdoPrView', 'wwwroot', 'investigation.js'), 'utf8');
 const diagramSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'AdoPrView', 'wwwroot', 'explain-diagrams.js'), 'utf8');
+const mergeOrderSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'AdoPrView', 'wwwroot', 'merge-order.js'), 'utf8');
 
 function setup(search = '?mock=1', native = false) {
   const elements = new Map();
@@ -17,6 +18,7 @@ function setup(search = '?mock=1', native = false) {
     insertAdjacentHTML(_, html) { this.innerHTML += html; },
     showModal() { this.open = true; }, close() { this.open = false; },
     appendChild(child) { this.children.push(child); }, remove() {},
+    setAttribute() {},
   });
   const document = {
     documentElement: { dataset: {} },
@@ -42,6 +44,7 @@ function setup(search = '?mock=1', native = false) {
   context.AppTheme = window.AppTheme;
   vm.runInContext(investigationSource, context);
   vm.runInContext(diagramSource, context);
+  vm.runInContext(mergeOrderSource, context);
   vm.runInContext(source.replace(/^boot\(\)\.catch.*$/m, '') + '\nglobalThis.hooks = { S, onHostMessage, onAction, actionButtons, renderDetail, setSnapshot, flushRowUpdates, renderHeader, renderRows, undoHide, baseVisible, updateCopilotRun, renderRunShelf, runForPr, runActive, onDrawerAction, loadApprovalSettings, renderDrawer, renderExplanation, updateExplanation, explanationBody, renderVideo, updateVideo, videoContent, openSpeechSetup, onSpeechAction, closeSpeechSetup, changeTheme, applySavedTheme, loadLog, logKey };', context);
   const { hooks } = context;
   const pr = {

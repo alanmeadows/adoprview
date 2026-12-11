@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Collections.Concurrent;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
@@ -22,6 +23,7 @@ public sealed class MainWindow : Window, IApprovalUi
     readonly CopilotRunService _copilot = new();
     readonly ExplainService _explain;
     readonly InvestigationService _investigation;
+    readonly MergeOrderService _mergeOrder;
     readonly AzureSpeech _speech = new();
     readonly VideoArtifacts _videoArtifacts = new();
     readonly VideoRenderer _videoRenderer;
@@ -57,6 +59,7 @@ public sealed class MainWindow : Window, IApprovalUi
         _store = new SettingsStore();
         (_approval, var approvalError) = ApprovalProviderLoader.Load(_store.Current.ApprovalProvider);
         _prs = new PrService(new AdoClient(), _store, _approval, approvalError);
+        _mergeOrder = new MergeOrderService(_prs, detail => _diagnostics.Record("merge-order", detail));
         _explain = new ExplainService(_prs.GetExplainContextAsync);
         _investigation = new InvestigationService(_prs.GetInvestigationSourceAsync, _prs.PostLensFindingsAsync,
             resolveExplanation: _explain.Resolve, captureReference: _prs.GetReferencePrContextAsync, resolveExplanationSection: _explain.Resolve);
@@ -165,6 +168,7 @@ public sealed class MainWindow : Window, IApprovalUi
                         _speech.Dispose();
                         await _explain.DisposeAsync();
                         await _investigation.DisposeAsync();
+                        await _mergeOrder.DisposeAsync();
                         _pop.Dispose();
                         _attentionSound.Dispose();
                     });
@@ -282,7 +286,7 @@ public sealed class MainWindow : Window, IApprovalUi
 
         _bridge = new Bridge(_prs, _store, PostAsync, Kick, _approval, this, HandleCopilotAsync, HandlePopAsync,
             HandleExplainAsync, themeChanged: ApplyTheme, videoAction: HandleVideoAsync, investigationAction: HandleInvestigationAsync,
-            copilotAcknowledged: id => _copilotDelivery?.Acknowledge(id), updateAction: HandleUpdateAsync);
+            copilotAcknowledged: id => _copilotDelivery?.Acknowledge(id), updateAction: HandleUpdateAsync, mergeOrderAction: HandleMergeOrderAsync);
         ResetCopilotDelivery(waitForReady: true);
         _explain.Changed += state => _ = RunNativeActionAsync("explanation-state-delivery", () => _bridge.PushExplanationAsync(state));
         _investigation.Changed += state => _ = RunNativeActionAsync("investigation-state-delivery", () => _bridge.PushInvestigationAsync(state));
@@ -350,6 +354,20 @@ public sealed class MainWindow : Window, IApprovalUi
             return await _explain.CancelAsync(key, parameters["requestId"]?.GetValue<string>() ?? throw new ArgumentException("Missing explanation ID."));
         _prs.Find(key); // Reject keys that are not in the loaded dashboard before starting work.
         return _explain.Start(key);
+    }
+
+    async Task<object> HandleMergeOrderAsync(string action, JsonObject p)
+    {
+        if (!Guid.TryParse(p["runId"]?.GetValue<string>(), out var id) || id == Guid.Empty)
+            throw new InvalidOperationException("Missing merge-order run ID.");
+        if (action == "cancelMergeOrder")
+        {
+            _mergeOrder.Cancel(id);
+            return new { cancelled = true };
+        }
+        var request = p.Deserialize<MergeOrderRequest>(Bridge.Json) ?? throw new InvalidOperationException("Invalid merge-order request.");
+        return await _mergeOrder.Start(request, state =>
+            _ = RunNativeActionAsync("merge-order-progress-delivery", () => _bridge!.PushMergeOrderProgressAsync(state)));
     }
 
     async Task<object> HandleInvestigationAsync(string action, JsonObject p)
