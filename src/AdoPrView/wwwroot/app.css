@@ -112,11 +112,7 @@ select {
 .statusline .dot.busy { background: var(--waiting); animation: blink 1s ease-in-out infinite; }
 .merge-order-panel { flex: none; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
 .merge-order-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin-bottom: 5px; }
-.merge-order-fields label { display: grid; gap: 3px; font-size: 12px; color: var(--text2); min-width: 0; }
-.merge-order-fields .merge-order-opt-in { display: flex; align-items: center; padding-bottom: 5px; }
-#mergeOrderGroup { max-width: min(30rem, 85vw); }
-#mergeOrderImage { width: 18em; max-width: 85vw; }
-#mergeOrderStart, #mergeOrderStop { width: 8rem; }
+#mergeOrderStop { width: 8rem; }
 #mergeOrderStatus { margin: 4px 0; block-size: 3em; overflow: auto; }
 .merge-order-detail-slot { min-block-size: 1.5em; }
 #mergeOrderReasons { position: relative; }

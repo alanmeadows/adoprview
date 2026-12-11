@@ -4,32 +4,49 @@ const mergeOrderRanks = new Map();
 const MO = { open: false, run: null, settling: false, result: null, message: '', ranksApplied: false };
 const MERGE_ORDER_LIMIT = 12;
 
-function mergeOrderGroups(snapshot = S.pendingSnapshot || S.snap) {
-  const groups = new Map();
-  if (S.lane !== 'needsHuman') return groups;
-  for (const p of baseVisible(snapshot)) {
-    if (p.lane !== 'needsHuman' || !p.isActive || p.isDraft || p.isHidden || p.error ||
-        !p.projectId || !p.repoId || !p.targetRef?.startsWith('refs/heads/')) continue;
-    const key = JSON.stringify([p.org.toLowerCase(), p.projectId.toLowerCase(), p.repoId.toLowerCase(), p.targetRef]);
-    if (!groups.has(key)) groups.set(key, { label: `${p.repo} → ${p.targetBranch} (${p.org} / ${p.project})`, prs: [] });
-    groups.get(key).prs.push(p);
-  }
-  return groups;
+function mergeOrderLaneRows(snapshot = S.pendingSnapshot || S.snap) {
+  return S.scope === 'drafts' ? [] : baseVisible(snapshot).filter(p => p.lane === 'needsHuman');
 }
 
-function mergeOrderFilter() { return JSON.stringify([S.lane, S.scope, S.q, S.repo]); }
-function mergeOrderImageId() { return $('#mergeOrderImage').value.trim(); }
+function mergeOrderScope(snapshot = S.pendingSnapshot || S.snap) {
+  const rows = mergeOrderLaneRows(snapshot);
+  const groups = new Map();
+  const validId = id => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) && id !== '00000000-0000-0000-0000-000000000000';
+  for (const p of rows) {
+    const repo = repoKey(p);
+    const target = snapshot.defaultBranches?.[repo];
+    if (!groups.has(repo)) groups.set(repo, {
+      label: `${p.repo} (${p.org} / ${p.project})`, target, prs: [], total: 0, nonDefault: 0, skipped: 0,
+    });
+    const group = groups.get(repo);
+    group.total++;
+    if (!p.isActive || p.isDraft || p.isIgnoredDraft || p.isHidden || p.error ||
+        !validId(p.projectId) || !validId(p.repoId) || !p.targetRef?.startsWith('refs/heads/') || !target) group.skipped++;
+    else if (p.targetRef !== target) group.nonDefault++;
+    else group.prs.push(p);
+  }
+  const eligible = [...groups].filter(([, group]) => group.prs.length > 0);
+  const selected = S.repo ? groups.get(S.repo) : eligible.length === 1 ? eligible[0][1]
+    : groups.size === 1 ? groups.values().next().value : null;
+  return { rows, groups, eligible, selected };
+}
+
+function mergeOrderFilter() {
+  const s = S.settings;
+  return JSON.stringify([S.lane, S.scope, S.q, S.repo, s?.mergeOrderAllowValidation, s?.mergeOrderFallbackStrategy,
+    s?.fixBackend, s?.fixBackend === 'wsl' ? s.wslDistro : null]);
+}
 function mergeOrderSignature(group) {
-  return JSON.stringify((group?.prs || []).map(p => [p.key, p.sourceBranch, p.targetRef,
+  return JSON.stringify([group?.target, (group?.prs || []).map(p => [p.key, p.sourceBranch, p.targetRef,
     p.mergeOrderSourceCommit, p.currentTargetCommit, p.mergeOrderIteration, p.mergeStrategy])
-    .sort((a, b) => a[0].localeCompare(b[0])));
+    .sort((a, b) => a[0].localeCompare(b[0]))]);
 }
 
 function mergeOrderObserve(snapshot) {
   if (!MO.run) return;
   const changedFilter = mergeOrderFilter() !== MO.run.filter;
-  if (changedFilter || snapshot.error || mergeOrderSignature(mergeOrderGroups(snapshot).get(MO.run.group)) !== MO.run.signature) {
-    clearMergeOrder(changedFilter ? 'The view filters changed.' : 'The visible group or a pinned revision changed.');
+  if (changedFilter || snapshot.error || mergeOrderSignature(mergeOrderScope(snapshot).selected) !== MO.run.signature) {
+    clearMergeOrder(changedFilter ? 'The view filters or analysis settings changed.' : 'The selected repository, default branch, or a pinned revision changed.');
     if (S.lane !== 'needsHuman') MO.open = false;
     S.rowsPending = true;
     requestAnimationFrame(flushRowUpdates);
@@ -89,38 +106,25 @@ function renderMergeOrder() {
   panel.hidden = toggle.hidden || !MO.open;
   toggle.setAttribute('aria-expanded', String(!panel.hidden));
   if (panel.hidden) return;
-  const groups = mergeOrderGroups();
-  const groupSelect = $('#mergeOrderGroup'), previous = groupSelect.value;
-  const options = [...groups].map(([key, group]) =>
-    `<option value="${esc(key)}">${esc(group.label)} · ${group.prs.length} eligible PRs</option>`).join('');
-  if (groupSelect.dataset.options !== options) {
-    groupSelect.innerHTML = options || '<option value="">No eligible PRs</option>';
-    groupSelect.dataset.options = options;
-    if (groups.has(previous)) groupSelect.value = previous;
-  }
   const busy = !!MO.run?.running;
-  const opt = $('#mergeOrderOptIn'), image = $('#mergeOrderImage');
-  const selected = groups.get(groupSelect.value);
-  for (const field of [groupSelect, opt, image, $('#mergeOrderStrategy')]) field.disabled = busy || MO.settling;
-  $('#mergeOrderStart').disabled = busy || MO.settling || !selected || selected.prs.length > MERGE_ORDER_LIMIT ||
-    !opt.checked || !/^sha256:[0-9a-f]{64}$/.test(mergeOrderImageId());
-  $('#mergeOrderStart').hidden = busy;
+  const scope = mergeOrderScope();
+  const { rows, selected } = scope;
   $('#mergeOrderStop').hidden = !busy;
   $('#mergeOrderClear').disabled = busy || !MO.run;
-  const scope = [S.scope === 'mine' ? 'Mine' : S.scope === 'watched' ? 'Mine + watched' : 'All authors',
-    S.repo || 'All repositories', S.q.trim() && `Search: ${S.q.trim()}`].filter(Boolean);
-  $('#mergeOrderScope').textContent = `Scope: ${scope.join(' · ')}`;
+  const target = selected?.target?.slice('refs/heads/'.length);
+  $('#mergeOrderScope').textContent = selected
+    ? `${rows.length} Needs Human · ${selected.prs.length} eligible for ${selected.label}${target ? ` → ${target}` : ''} · ` +
+      `${selected.nonDefault} target a non-default branch · ${selected.skipped} skipped (draft or missing verification) · ${rows.length - selected.total} in other repositories`
+    : `${rows.length} Needs Human across ${scope.groups.size} repositories · ${scope.eligible.length} repositories with eligible PRs`;
   const status = $('#mergeOrderStatus');
   const receipt = mergeOrderRanks.size ? (MO.ranksApplied ? 'Showing verified merge order. ' : 'Verified, waiting to update the table. ') : '';
-  const message = (receipt + MO.message) || (selected?.prs.length > MERGE_ORDER_LIMIT ? `Narrow the filters to at most ${MERGE_ORDER_LIMIT} eligible PRs.` :
-    'Verifies the target baseline, then each cumulative merge. The tool only suggests an order.');
+  const message = (receipt + MO.message) || mergeOrderBlocker(scope);
   if (status.textContent !== message) status.textContent = message;
   const reasons = $('#mergeOrderReasons');
   reasons.hidden = !MO.result?.rows?.length;
   if (MO.result && reasons.dataset.run !== MO.result.runId) {
     reasons.dataset.run = MO.result.runId;
-    const group = groups.get(MO.run?.group);
-    const members = new Map((group?.prs || []).map(p => [p.key, p.id]));
+    const members = new Map((selected?.prs || []).map(p => [p.key, p.id]));
     const rows = [...MO.result.rows].sort((a, b) => (mergeOrderRanks.get(a.key) || Infinity) - (mergeOrderRanks.get(b.key) || Infinity));
     $('#mergeOrderReasonList').innerHTML = rows.map(r => {
       const strategy = r.strategy && `${r.assumed ? 'assumed ' : ''}${r.strategy === 'noFastForward' ? 'no-fast-forward' : r.strategy}`;
@@ -130,10 +134,23 @@ function renderMergeOrder() {
   }
 }
 
+function mergeOrderBlocker({ rows, selected, eligible }) {
+  if (!S.settings?.mergeOrderAllowValidation) return 'Enable Run Go vet on the configured host in Settings > Analyze merge order.';
+  if (S.settings.fixBackend === 'wsl' && !S.settings.wslDistro?.trim()) return 'Select an installed WSL distro in Settings > Copilot Fix.';
+  if (eligible.length > 1) return 'Choose one repository in the dashboard repository filter, then select Analyze merge order again.';
+  if ((S.pendingSnapshot || S.snap).error) return 'Refresh Needs Human before analyzing merge order.';
+  if (rows.length && (!selected || !selected.target) && eligible.length === 0)
+    return 'No eligible PRs with a verified default branch. Refresh Needs Human or check the repository in Azure DevOps.';
+  if (!selected?.prs.length) return 'No eligible Needs Human PRs target the repository’s default branch.';
+  if (selected.prs.length > MERGE_ORDER_LIMIT) return `Narrow the filters to at most ${MERGE_ORDER_LIMIT} eligible PRs.`;
+  return '';
+}
+
 function mergeOrderProgress(p) {
   if (!MO.run?.running || MO.run.id !== p.runId || !MO.open) return;
   MO.message = ({
-    pinning: 'Pinning target and PR revisions…', fetching: 'Reading the pinned target into isolated Git…',
+    pinning: 'Pinning target and PR revisions…', preparing: 'Checking installed Go on the configured host…',
+    fetching: 'Reading the pinned target into a disposable Git repository…',
     baseline: 'Checking the target baseline with Go vet…', planning: 'Planning candidate order…',
     trial: `Checking cumulative step ${p.verified + 1} of ${p.total} · trial ${p.trials}…`,
     verifying: `Rechecking pinned PR and target revisions · ${p.verified} initially verified…`,
@@ -143,24 +160,22 @@ function mergeOrderProgress(p) {
 }
 
 async function startMergeOrder() {
-  const snapshot = S.pendingSnapshot || S.snap;
-  const key = $('#mergeOrderGroup').value;
-  const group = mergeOrderGroups(snapshot).get(key);
-  if ($('#mergeOrderStart').disabled || !group) return;
+  MO.open = true;
+  const scope = mergeOrderScope();
+  if (MO.run?.running || MO.settling) return;
+  const blocker = mergeOrderBlocker(scope);
+  if (blocker) { MO.message = ''; renderMergeOrder(); return; }
+  const group = scope.selected;
   clearMergeOrder();
-  const run = { id: crypto.randomUUID(), group: key, filter: mergeOrderFilter(), signature: mergeOrderSignature(group),
-    image: mergeOrderImageId(), running: true };
+  const run = { id: crypto.randomUUID(), filter: mergeOrderFilter(), signature: mergeOrderSignature(group), running: true };
   MO.run = run;
-  MO.message = 'Starting isolated analysis…';
-  const allowValidation = $('#mergeOrderOptIn').checked;
-  $('#mergeOrderOptIn').checked = false;
+  MO.message = 'Starting merge-order analysis…';
   renderMergeOrder();
   $('#mergeOrderStop').focus();
   renderRows(true);
   try {
     const result = await rpc('analyzeMergeOrder', {
       runId: run.id, lane: S.lane, scope: S.scope, query: S.q, repo: S.repo, keys: group.prs.map(p => p.key),
-      strategy: $('#mergeOrderStrategy').value, image: run.image, allowValidation,
     });
     mergeOrderObserve(S.pendingSnapshot || S.snap);
     if (MO.run !== run || result.runId !== run.id) return;
@@ -170,7 +185,7 @@ async function startMergeOrder() {
     const planner = ({ copilot: 'Copilot proposal', fallback: 'Deterministic fallback' })[result.planner];
     const total = group.prs.length;
     MO.message = result.status === 'complete'
-      ? `${mergeOrderRanks.size} of ${total} verified in this order · ${total - mergeOrderRanks.size} unranked · ${group.label}${planner ? ` · ${planner}` : ''}. ${result.detail}`
+      ? `${mergeOrderRanks.size} of ${total} verified in this order · ${total - mergeOrderRanks.size} unranked${planner ? ` · ${planner}` : ''}. ${result.detail}`
       : result.detail;
     renderRows(true);
   } catch (e) {
@@ -186,21 +201,7 @@ async function startMergeOrder() {
 
 function wireMergeOrder() {
   const toggle = $('#mergeOrderToggle');
-  toggle.addEventListener('click', () => {
-    MO.open = !MO.open;
-    renderMergeOrder();
-    if (MO.open) $('#mergeOrderGroup').focus();
-  });
-  $('#mergeOrderOptIn').addEventListener('input', renderMergeOrder);
-  $('#mergeOrderImage').addEventListener('input', () => {
-    if (MO.run && mergeOrderImageId() !== MO.run.image) {
-      clearMergeOrder('The validator image changed. Run analysis again to verify the order.');
-      renderRows(true);
-    } else renderMergeOrder();
-  });
-  for (const id of ['mergeOrderGroup', 'mergeOrderStrategy'])
-    $(`#${id}`).addEventListener('change', () => { clearMergeOrder(); renderRows(true); });
-  $('#mergeOrderStart').addEventListener('click', () => void startMergeOrder());
+  toggle.addEventListener('click', () => void startMergeOrder());
   $('#mergeOrderStop').addEventListener('click', () => {
     clearMergeOrder('Cancelled. No ranks applied.');
     renderRows(true);

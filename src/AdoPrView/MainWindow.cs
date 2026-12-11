@@ -366,7 +366,7 @@ public sealed class MainWindow : Window, IApprovalUi
             return new { cancelled = true };
         }
         var request = p.Deserialize<MergeOrderRequest>(Bridge.Json) ?? throw new InvalidOperationException("Invalid merge-order request.");
-        return await _mergeOrder.Start(request, state =>
+        return await _mergeOrder.Start(request, _store.Current, state =>
             _ = RunNativeActionAsync("merge-order-progress-delivery", () => _bridge!.PushMergeOrderProgressAsync(state)));
     }
 

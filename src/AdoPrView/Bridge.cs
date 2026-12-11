@@ -208,8 +208,14 @@ public sealed class Bridge(PrService prs, SettingsStore store, Func<string, Task
             case "saveSettings":
                 var form = p["settings"]!.AsObject();
                 var incoming = form.Deserialize<AppSettings>(Json)!;
+                var savesFallback = form.Any(field => field.Key.Equals("mergeOrderFallbackStrategy", StringComparison.OrdinalIgnoreCase));
+                if (savesFallback && !AppSettings.ValidMergeOrderStrategy(incoming.MergeOrderFallbackStrategy))
+                    throw new ArgumentException("Choose squash or no-fast-forward in Settings > Analyze merge order.");
                 store.Update(s =>
                 {
+                    if (savesFallback) s.MergeOrderFallbackStrategy = incoming.MergeOrderFallbackStrategy;
+                    if (form.Any(field => field.Key.Equals("mergeOrderAllowValidation", StringComparison.OrdinalIgnoreCase)))
+                        s.MergeOrderAllowValidation = incoming.MergeOrderAllowValidation;
                     if (p["settings"]!.AsObject().Any(field => field.Key.Equals("fixBackend", StringComparison.OrdinalIgnoreCase)))
                     {
                         if (incoming.FixBackend is not ("windows-native" or "wsl"))

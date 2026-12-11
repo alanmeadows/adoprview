@@ -1,6 +1,5 @@
-using System.Formats.Tar;
+using System.Diagnostics;
 using System.IO;
-using System.Reflection;
 using System.Text;
 using AdoPrView;
 
@@ -40,18 +39,22 @@ internal static class MergeOrderTests
                 Org = org, Project = "Sample", Repo = "shared-name", TargetRef = "refs/heads/" + target,
                 Title = "Synthetic change", Author = new("Fixture", null, null), Url = "", Lane = lane, IsDraft = draft,
             };
-            var snapshot = new Snapshot { Prs = [Pr("1", repo, "main"), Pr("2", otherRepo, "main", org: "other"), Pr("3", repo, "other"),
-                Pr("4", repo, "main", Lane.Waiting), Pr("5", repo, "main", draft: true), Pr("6", repo, "main")] };
-            var request = new MergeOrderRequest(Guid.NewGuid(), "needsHuman", "all", "", "", ["1", "6"], "squash", "", true);
+            var snapshot = new Snapshot { Prs = [Pr("1", repo, "trunk"), Pr("2", otherRepo, "main", org: "other"), Pr("3", repo, "main"),
+                Pr("4", repo, "trunk", Lane.Waiting), Pr("5", repo, "trunk", draft: true), Pr("6", repo, "trunk")],
+                DefaultBranches = new() { ["fixture/sample/shared-name"] = "refs/heads/trunk", ["other/sample/shared-name"] = "refs/heads/main" } };
+            var request = new MergeOrderRequest(Guid.NewGuid(), "needsHuman", "all", "", "fixture/sample/shared-name", ["1", "6"]);
             var selection = PrService.SelectMergeOrder(snapshot, new(), request).Selection;
-            Check(selection.Group.Repo == repo && selection.Group.Target == "refs/heads/main" &&
+            Check(selection.Group.Repo == repo && selection.Group.Target == "refs/heads/trunk" &&
                 selection.Members.Select(p => p.Key).SequenceEqual(["1", "6"]), "Wrong target group or membership");
-            Check(PrService.SelectMergeOrder(snapshot, new(), request with { Repo = "fixture/sample/shared-name" }).Selection.Group == selection.Group,
-                "The qualified repository filter rejected its own group");
+            Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Repo = "" }));
             Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Repo = "other/sample/shared-name" }));
             Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Keys = ["1"] }));
-            Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Keys = ["1", "4", "6"] }));
+            foreach (var excluded in new[] { "3", "4", "5" })
+                Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Keys = ["1", excluded, "6"] }));
             Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Lane = "" }));
+            snapshot.DefaultBranches.Remove(request.Repo);
+            Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request));
+            snapshot.DefaultBranches[request.Repo] = "refs/heads/trunk";
             snapshot.Prs[0].Lane = Lane.Waiting;
             Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request));
 
@@ -104,8 +107,6 @@ internal static class MergeOrderTests
         await test("merge order stops after unconfirmed validator cleanup even with an earlier passing prefix", async () =>
         {
             const string name = "adoprview-merge-order-fixture";
-            using var deadline = new CancellationTokenSource();
-            deadline.Cancel();
             var calls = new List<string>();
             var git = new TrialGit((tip, head) =>
             {
@@ -115,9 +116,7 @@ internal static class MergeOrderTests
             var validator = new TrialValidator(commit =>
             {
                 if (commit == "rootA") return new("passed", "fixture pass");
-                MergeOrderDocker.RemoveContainerAsync(name, created: true,
-                    _ => Task.FromCanceled<MergeOrderCommand>(deadline.Token)).GetAwaiter().GetResult();
-                throw new InvalidOperationException("Cleanup unexpectedly returned.");
+                throw new MergeOrderCleanupException(name);
             });
             MergeOrderCandidate[] candidates = [new("p1", "a", "A", "root", "squash", true),
                 new("p2", "b", "B", "root", "squash", true), new("p3", "c", "C", "root", "squash", true)];
@@ -127,13 +126,93 @@ internal static class MergeOrderTests
                     (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3"]}"""), (_, _) => { }, _ => { }, CancellationToken.None);
                 throw new InvalidOperationException("Analysis returned an order after cleanup timed out.");
             }
-            catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
+            catch (MergeOrderCleanupException ex)
             {
                 Check(ex.Message.Contains(name) && calls.SequenceEqual(["A", "B"]),
-                    "Cleanup failure did not identify the container or stop further trials.");
+                    "Cleanup failure did not identify the retained workspace or stop further trials.");
             }
         });
         await test("merge order simulates cumulative Git parents and conflicts without changing the fixture checkout", RealGitAsync);
+        await test("merge order selects only the configured Go host and reports missing native tools", async () =>
+        {
+            var root = Directory.CreateTempSubdirectory("adoprview-merge-order-host-").FullName;
+            try
+            {
+                var settings = new AppSettings { WslDistro = "Fixture Distro" };
+                Check(settings.FixHost() == ("windows-native", null), "Windows borrowed WSL host configuration");
+                var missing = new MergeOrderLocal(new(root), root, settings.FixHost(), root);
+                var check = await missing.PrepareAsync(default);
+                Check(check.Status == "unavailable" && check.Detail.Contains("Windows"), "Missing selected-host Go was not reported");
+                var bin = Directory.CreateDirectory(Path.Combine(root, "fixture bin")).FullName;
+                File.WriteAllText(Path.Combine(bin, "go.exe"), "not an executable: selection fixture");
+                var executable = MergeOrderGo.FindWindowsGo(string.Join(Path.PathSeparator, ["relative", root, $"\"{bin}\""]));
+                Check(executable == Path.Combine(bin, "go.exe"), "Go lookup did not pick the explicit PATH executable");
+                var command = MergeOrderGo.WindowsCommand(executable!, root, ["-C", "src/a b", "vet", "./..."]);
+                Check(command.FileName == executable && command.ArgumentList.SequenceEqual(["-C", "src/a b", "vet", "./..."]) &&
+                    command.Environment["GOTOOLCHAIN"] == "local" && command.Environment["GOFLAGS"] == "" &&
+                    !command.Environment.ContainsKey("GIT_CONFIG_VALUE_0"), "Unexpected native Go invocation or inherited auth");
+                settings.FixBackend = "wsl";
+                var wsl = MergeOrderGo.WslCommand(settings.FixHost().Distro!, root, Guid.NewGuid().ToString("N"), ["version"]);
+                Check(wsl.ArgumentList.Take(6).SequenceEqual(["--distribution", "Fixture Distro", "--cd", root, "--exec", "/usr/bin/python3"]) &&
+                    !wsl.Environment.ContainsKey("WSLENV"), "Unexpected WSL distro, path, or environment");
+                settings.WslDistro = "";
+                Reject<ArgumentException>(() => settings.FixHost());
+            }
+            finally { MergeOrderGit.DeleteOwnedDirectory(root); }
+        });
+        if (Environment.GetEnvironmentVariable("ADOPRVIEW_MERGE_ORDER_REAL_GO") is { } distro && distro != "windows-native")
+            await test("merge order WSL cancellation reaps a descendant even in a separate process group", () => WslCancellationAsync(distro));
+    }
+
+    static async Task WslCancellationAsync(string distro)
+    {
+        var root = Directory.CreateTempSubdirectory("adoprview-merge-order-stop-").FullName;
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var receipt = Guid.NewGuid().ToString("N");
+        var command = MergeOrderGo.WslCommand(distro, root, receipt, ["-I", "-S", "-c", """
+            import pathlib, subprocess, time
+            child = subprocess.Popen(["/usr/bin/sleep", "60"], start_new_session=True)
+            marker = pathlib.Path("pending")
+            marker.write_text(str(child.pid))
+            marker.rename("descendant")
+            time.sleep(60)
+            """]);
+        var script = command.ArgumentList.IndexOf("-c") + 1;
+        command.ArgumentList[script] = command.ArgumentList[script]
+            .Replace("go = shutil.which(\"go\", path=path)", "go = \"/usr/bin/python3\"", StringComparison.Ordinal);
+        var running = MergeOrderGo.RunWslAsync(command, root, receipt, limit.Token);
+        try
+        {
+            var marker = Path.Combine(root, "descendant");
+            while (!File.Exists(marker) && !running.IsCompleted) await Task.Delay(25, limit.Token);
+            Check(File.Exists(marker), "The WSL fixture never started a Linux descendant");
+            limit.Cancel();
+            await ExpectCancelled();
+            Check(File.Exists(Path.Combine(root, receipt + ".done")), "Missing Linux cleanup receipt");
+            var pid = int.Parse(File.ReadAllText(marker));
+            var probe = new ProcessStartInfo(WslCopilotRunTransport.WslExecutable) { WorkingDirectory = Environment.SystemDirectory };
+            foreach (var arg in new[] { "--distribution", distro, "--exec", "/usr/bin/test", "!", "-e", $"/proc/{pid}/stat" })
+                probe.ArgumentList.Add(arg);
+            using var probeLimit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var stopped = await MergeOrderProcess.RunAsync(probe, probeLimit.Token);
+            Check(stopped.ExitCode == 0, "The cancelled WSL validator left its Linux descendant alive");
+        }
+        finally
+        {
+            if (!running.IsCompleted)
+            {
+                limit.Cancel();
+                await ExpectCancelled();
+            }
+            if (File.Exists(Path.Combine(root, receipt + ".done"))) await MergeOrderGit.DeleteOwnedDirectoryAsync(root);
+        }
+
+        async Task ExpectCancelled()
+        {
+            try { await running; }
+            catch (OperationCanceledException) when (limit.IsCancellationRequested) { return; }
+            throw new InvalidOperationException("The WSL fixture did not acknowledge cancellation.");
+        }
     }
 
     sealed class TrialGit(Func<string, string, MergeOrderTrial> merge, Func<string, string, bool>? ancestor = null) : IMergeOrderGit
@@ -183,7 +262,8 @@ internal static class MergeOrderTests
             Write(".gitattributes", "raw.bin export-ignore\n"u8.ToArray());
             Write("raw.bin", [0, 13, 10, 255, 128]);
             foreach (var mod in new[] { "go.mod", @"vendor\dep\go.mod", @"testdata\fixture\go.mod" })
-                Write(mod, "module synthetic.example/fixture\n\ngo 1.26\n"u8.ToArray());
+                Write(mod, "module synthetic.example/fixture\n\ngo 1.20\n"u8.ToArray());
+            Write("fixture.go", "package fixture\n"u8.ToArray());
             var baseline = await Commit("baseline");
             await Fixture("checkout", "-b", "first", baseline);
             Write("shared.txt", "first\n"u8.ToArray());
@@ -248,29 +328,37 @@ internal static class MergeOrderTests
             await Isolated("read-tree", baseline);
             await Isolated("update-index", "--add", "--cacheinfo", $"120000,{blob},fixture-link");
             var unsupported = await Isolated("commit-tree", await Isolated("write-tree"), "-p", baseline, "-m", "Unsupported tracked link");
-            var validator = new MergeOrderDocker(git, isolated, "sha256:" + new string('a', 64));
-            // Skip the Docker preflight: this tree must be rejected before a container is created.
-            typeof(MergeOrderDocker).GetField("_ready", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(validator, true);
+            var validatorRoot = Path.Combine(root, "validator");
+            var validator = new MergeOrderLocal(git, validatorRoot, ("windows-native", null), root);
             var check = await validator.CheckAsync(unsupported, ct);
             Check(check.Status == "unavailable" && check.Detail.Contains("symlinks", StringComparison.Ordinal),
                 "Unsupported tree did not report why validation was unavailable");
 
-            using var tar = new MemoryStream();
-            var modules = await git.ExportTreeAsync(next.Commit!, tar, ct);
+            var destination = Path.Combine(root, "tracked-tree");
+            var modules = await git.ExportTreeAsync(next.Commit!, destination, ct);
             Check(modules.SequenceEqual(["go.mod", "nested/go.mod"]), "Tracked module inventory was incomplete or included fixtures");
-            tar.Position = 0;
-            using var archive = new TarReader(tar);
-            TarEntry? entry;
-            byte[]? bytes = null;
-            while ((entry = archive.GetNextEntry()) is not null)
-                if (entry.Name == "raw.bin")
-                {
-                    using var data = new MemoryStream();
-                    entry.DataStream!.CopyTo(data);
-                    bytes = data.ToArray();
-                }
-            Check(bytes?.SequenceEqual(new byte[] { 0, 13, 10, 255, 128 }) == true, "Archive used attributes or converted blob bytes");
+            Check(File.ReadAllBytes(Path.Combine(destination, "raw.bin")).SequenceEqual(new byte[] { 0, 13, 10, 255, 128 }),
+                "Materialization used attributes or converted blob bytes");
             Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes($"120000 blob {first}\tbad\0")));
+            Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes($"160000 commit {first}\tbad\0")));
+            foreach (var path in new[] { "../bad", "sub/COM1.txt", "sub/alias~1.txt", "sub/bad:stream", "sub/dot." })
+                Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes($"100644 blob {first}\t{path}\0")));
+            Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes($"100644 blob {first}\tDir/a\0" +
+                $"100644 blob {first}\tdir/b\0")));
+            Reject<InvalidDataException>(() => MergeOrderLocal.CheckReplacements(
+                """{"Replace":[{"New":{"Path":"../fixture"}}]}"""u8.ToArray(), destination, destination));
+            MergeOrderLocal.CheckReplacements("""{"Replace":[{"New":{"Path":"./nested"}}]}"""u8.ToArray(), destination, destination);
+            if (Environment.GetEnvironmentVariable("ADOPRVIEW_MERGE_ORDER_REAL_GO") is { } backend)
+            {
+                var host = backend == "windows-native" ? (backend, (string?)null) : ("wsl", backend);
+                var real = new MergeOrderLocal(git, validatorRoot, host);
+                var ready = await real.PrepareAsync(ct);
+                Check(ready.Status == "passed", ready.Detail);
+                var passed = await real.CheckAsync(baseline, ct);
+                Check(passed.Status == "passed", passed.Detail);
+                Check(!Directory.EnumerateDirectories(validatorRoot).Any(dir => Guid.TryParseExact(Path.GetFileName(dir), "N", out _)),
+                    "Successful tool run leaked its trial tree");
+            }
             Check(await Fixture("show-ref") == refs && await Fixture("rev-parse", "HEAD") == independent &&
                 (await Fixture("status", "--short")).Length == 0, "Analysis modified the fixture checkout or refs");
         }

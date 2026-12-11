@@ -119,6 +119,7 @@ public sealed class Snapshot
     public bool Refreshing { get; init; }
     public string? Error { get; init; }
     public List<string> RepoErrors { get; init; } = new();
+    public Dictionary<string, string> DefaultBranches { get; init; } = new();
     public List<CompletedPr> Completed { get; init; } = new();
     public List<CompletedHistoryWarning> CompletedWarnings { get; init; } = new();
     public string? Me { get; init; }

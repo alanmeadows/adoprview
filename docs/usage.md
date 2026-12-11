@@ -193,16 +193,19 @@ requirement and no warnings or waits are invented.
 
 ## Merge-order analysis
 
-1. Select **Needs Human**, then **Analyze merge order**. Pick a repository and
-   target branch. The app includes only active, non-draft PRs in that lane
-   that match the current filters, not rows retained from another lane. If you
-   have more than 12 eligible PRs in the group, narrow the filters first.
-2. Choose the assumed strategy for PRs without one set in Azure DevOps.
-   Local simulation supports squash and no-fast-forward. Forks and unsupported
-   strategies are not verified.
-3. Enter the ID of a trusted local validator image, opt in to **Run isolated
-   Go vet**, and run the analysis. Git for Windows 2.38 or later and Docker
-   Desktop's local Linux engine are required.
+1. In **Settings > Analyze merge order**, enable **Run Go vet on the configured
+   host** and save. Choose squash (the default) or no-fast-forward for PRs
+   that have no strategy set in Azure DevOps. Forks and unsupported strategies
+   are not verified.
+2. Select **Needs Human**, then click **Analyze merge order**. If multiple
+   repositories have eligible PRs, use the dashboard repository filter and
+   click again. The app uses Azure DevOps' configured default branch, not a
+   guessed `main`, and never retargets a PR.
+3. The lane count can be higher than the eligible count: it includes other
+   repositories, PRs targeting non-default branches, and visible skipped
+   rows such as drafts. Rows retained from other lanes don't count. If the
+   default branch isn't known, refresh or check it in Azure DevOps. Narrow the
+   filters if more than 12 PRs are eligible.
 
 The app checks the target by itself, then checks `go vet ./...` in every
 tracked Go module in each simulated cumulative merge. Modules are checked
@@ -222,32 +225,22 @@ guarantee of the optimal order or of Azure DevOps' merge engine or policies.
 
 ### Set up the local validator
 
-Build or preload a trusted `linux/amd64` image into Docker Desktop's Linux
-engine **before** running the app's analysis. Use an image your team controls
-with `/bin/sh`, GNU `tar`, `grep`, the required Go version, and any needed
-system tools (such as a C compiler for cgo). Do not declare Docker volumes.
-The image and toolchain must work as UID/GID `65532:65532`.
+Git for Windows 2.38 or later simulates the pinned merges. The validator uses
+installed Go (1.20 or later, and new enough for the project) on the host set in
+**Settings > Copilot Fix**. On Windows, put `go.exe` on the app's PATH. In WSL,
+select the exact distro; it needs `/usr/bin/python3`, installed Linux Go on
+PATH or in a conventional Go bin directory, and access to the app's Windows
+temporary run directory. There is no host or distro fallback and no checkout
+path to configure for analysis.
 
-If your modules don't vendor all dependencies, prepare a Go module cache
-from trusted, reviewed module versions outside the app. Copy it into the
-image at `/opt/merge-order/gomod`, readable by that UID, including the cache's
-`cache/download` metadata. Do not bake credentials into the image. For
-example, a team-maintained Dockerfile can use its approved Go base image and
-`COPY trusted-gomod-cache/ /opt/merge-order/gomod/`, with permissions set at
-build time. Getting the base image or populating the cache is a separate
-administrator/developer step; analysis never pulls images or downloads
-dependencies. To get the immutable ID after building or loading the image:
-
-```powershell
-docker --host npipe:////./pipe/dockerDesktopLinuxEngine image inspect --format '{{.Id}}' team-go-vet:local
-```
-
-The validation container has no network, no host checkout or socket mount,
-and no ADO credentials. It uses a read-only image, temporary in-container
-storage, and bounded CPU, memory and time. Go is run with `GOTOOLCHAIN=local`
-and `GOPROXY=off`; Go's automatic vendor mode remains available. Unavailable
-validation (including unsupported tree content such as symlinks and
-submodules) never yields active ranks.
+Go runs without the Git fetch credentials, your `GOFLAGS`, toolchain downloads,
+remote dependency downloads, or cgo. It uses vendored dependencies or reads the
+default Go download cache (`~/go/pkg/mod/cache/download`) as a local file
+proxy, writing only to disposable Go caches. Uncached dependencies, external
+local replacements, symlinks and submodules can make validation unavailable.
+The app limits tracked tree size, module count and runtime, but this is **not
+a security sandbox** or a hard host memory or disk quota. Only enable it for
+repositories and installed tools you trust.
 
 ## Row actions
 
