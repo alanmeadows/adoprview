@@ -826,6 +826,41 @@ static class MergeChecksTests
             Check(f.View(stranger).Gates["merge"].Detail?.Contains("paused without a verified eligible preview.") == true, "Watching did not refresh the merge tooltip: " + f.View(stranger).Gates["merge"].Detail);
         });
 
+        await test("merge order snapshot sends the observed source head, including when a re-check sees a new head", async () =>
+        {
+            using var f = new Fixture();
+            var pr = f.Add();
+            string? message = null;
+            var bridge = new Bridge(f.Service, f.Store, json => { message = json; return Task.CompletedTask; }, _ => { });
+            await f.Service.RefreshAsync();
+            await bridge.PushSnapshotAsync(f.Service.Current);
+            Check(JsonNode.Parse(message!)?["data"]?["prs"]?[0]?["currentSourceCommit"]?.GetValue<string>() == Fixture.Old,
+                "The dashboard did not receive the initial live head");
+            pr.Source = Fixture.New;
+            await f.Service.RestartMergeAsync(pr.Key);
+            await bridge.PushSnapshotAsync(f.Service.Current);
+            Check(JsonNode.Parse(message!)?["data"]?["prs"]?[0]?["currentSourceCommit"]?.GetValue<string>() == Fixture.New,
+                "The dashboard did not receive the updated live head from the re-check");
+        });
+
+        await test("merge order dashboard refresh failures persist until a full refresh completes", async () =>
+        {
+            using var f = new Fixture();
+            var pr = f.Add();
+            await f.Service.RefreshAsync();
+            f.Clock.FailNextRead = true;
+            await f.Service.RefreshAsync();
+            var error = f.Service.Current.Error;
+            Check(error == "Fixture clock unavailable.", "Fixture did not fail the dashboard refresh");
+            await f.Service.RefreshOneAsync(pr.Key);
+            Check(f.Service.Current.Error == error, "One PR refresh cleared the dashboard failure");
+            var snapshots = new List<Snapshot>();
+            f.Service.Changed += snapshots.Add;
+            await f.Service.RefreshAsync();
+            Check(snapshots[0].Refreshing && snapshots[0].Error == error && f.Service.Current.Error is null,
+                "The retry cleared the failure before full refresh evidence arrived, or never cleared it");
+        });
+
         await test("active list: a full 1000-PR page warns that some PRs may be missing", async () =>
         {
             using var f = new Fixture();
@@ -1097,7 +1132,13 @@ static class MergeChecksTests
     sealed class Clock : TimeProvider
     {
         DateTimeOffset _now = new(2026, 11, 1, 0, 0, 0, TimeSpan.Zero);
-        public override DateTimeOffset GetUtcNow() => _now;
+        public bool FailNextRead;
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (!FailNextRead) return _now;
+            FailNextRead = false;
+            throw new InvalidOperationException("Fixture clock unavailable.");
+        }
         public void Advance(TimeSpan span) => _now += span;
     }
 
