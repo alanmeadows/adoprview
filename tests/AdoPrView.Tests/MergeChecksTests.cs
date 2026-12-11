@@ -592,8 +592,7 @@ static class MergeChecksTests
                 Check(f.Patches.Count == 1 && !f.View(p).MergeRecheckPending &&
                     f.View(p).Lane == Lane.Blocked && f.View(p).Gates["merge"].Label == label,
                     "Cooldown was bypassed or real terminal status was masked");
-                if (status == "failure")
-                    Check(f.View(p).Gates["merge"].Detail!.Contains(p.MergeFailure), "Merge failure explanation was lost");
+                Check(f.View(p).Gates["merge"].Detail!.Contains(p.MergeFailure), "ADO's merge failure or policy rejection explanation was lost");
             });
 
         await test("stale merge result retains target read diagnostics until a verified completed preview arrives", async () =>

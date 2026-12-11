@@ -53,7 +53,7 @@ public sealed partial class PrService
         Gate gate = pr.MergeStatus switch
         {
             "failure" => new("fail", "Failed", pr.MergeFailure),
-            "rejectedByPolicy" => new("fail", "Rejected"),
+            "rejectedByPolicy" => new("fail", "Rejected", pr.MergeFailure),
             "queued" => new("pending", "Queued", "ADO reports a queued merge evaluation; human actions can proceed."),
             "succeeded" when freshness == MergeFreshness.Current => new("ok", "Clean"),
             "conflicts" when freshness == MergeFreshness.Current => new("fail", "Conflicts", $"Conflicts with {pr.TargetBranch}"),
