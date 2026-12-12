@@ -213,9 +213,11 @@ independently (`GOWORK=off`), except modules under `vendor` or `testdata`.
 Only the verified prefix moves to the top, with **Merge order #N** badges.
 **Step details** explains why other PRs were left unranked. A real check
 failure is different from a conflict, an unavailable toolchain or dependency,
-or a step that ran out of time. **Clear** restores the default order. If a
-merge, refresh, or filter change invalidates the result, rerun before merging
-the next PR; old ranks are not promoted.
+or a step that ran out of time. **Clear** restores the default order. A refresh
+with unchanged inputs keeps the order. The app removes ranks if eligible PRs,
+their revisions or strategies, or the default branch change or can no longer
+be verified. If that happens, refresh **Needs Human** and select **Analyze
+merge order** again before merging the next PR.
 
 Copilot sees only opaque candidate IDs, shared-path counts, and ancestry
 relationships. A deterministic fallback is labeled when Copilot can't

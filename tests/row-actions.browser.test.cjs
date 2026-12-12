@@ -414,19 +414,21 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
             id,key:'fixture:'+id,org:'example',project:'Demo',projectId:'00000000-0000-0000-0000-000000000001',
             repo:'Shared Name',repoId,title:'Synthetic fixture '+id,isDraft:false,isIgnoredDraft:false,isHidden:false,
             isActive:true,error:null,lane:'needsHuman',targetBranch:target,targetRef:'refs/heads/'+target,
-            currentTargetCommit:'a'.repeat(40),mergeOrderSourceCommit:String(id).padStart(40,'b'),
+            currentTargetCommit:'a'.repeat(40),currentTargetRead:target==='trunk'?2:1,
+            currentSourceCommit:String(id).padStart(40,'b'),mergeOrderSourceCommit:String(id).padStart(40,'b'),
             mergeOrderIteration:2,mergeStrategy:'',updated:'2026-01-01T00:00:00Z'});
           S.settings={...S.settings,ignoreDrafts:false,mergeOrderAllowValidation:true};
           setSnapshot({...S.snap,orderRevision:(S.snap.orderRevision||0)+1,
             defaultBranches:{'example/demo/shared name':'refs/heads/trunk','example/other demo/shared name':'refs/heads/main'},
             prs:[member(1),member(2),member(3,'next'),{...member(4,'main','00000000-0000-0000-0000-000000000003'),
-              project:'Other Demo',projectId:'00000000-0000-0000-0000-000000000004'},member(5),{...member(6),isDraft:true}]});
+              project:'Other Demo',projectId:'00000000-0000-0000-0000-000000000004'},member(5),
+              {...member(6),isDraft:true,currentTargetCommit:'d'.repeat(40),currentTargetRead:1}]});
           window.mergeOrderRpc=window.MockHost.rpc;
           window.MockHost.rpc=(method,p)=>{
             if(method==='analyzeMergeOrder'){
               window.mergeRequest=p;
-              return new Promise(resolve=>{window.mergeReply=(order)=>resolve({runId:p.runId,status:'complete',
-                planner:'fallback',order,detail:'Synthetic fixture only.',rows:p.keys.map(key=>({key,detail:'Synthetic validation'}))});});
+              return new Promise(resolve=>{window.mergeReply=(order,status='complete',detail='Synthetic fixture only.',base='a'.repeat(40))=>
+                resolve({runId:p.runId,status,planner:'fallback',base,order,detail,rows:p.keys.map(key=>({key,detail:'Synthetic validation'}))});});
             }
             if(method==='cancelMergeOrder'){window.mergeCancelled=p.runId;return Promise.resolve({cancelled:true});}
             return window.mergeOrderRpc(method,p);
@@ -458,6 +460,19 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await evaluate(`S.settings.mergeOrderAllowValidation=true`);
         const unranked = await rows();
         await start();
+        await evaluate(`window.mergeFresh=structuredClone(S.snap);
+          onHostMessage({event:'snapshot',data:{...window.mergeFresh,refreshing:true}});
+          onHostMessage({event:'snapshot',data:{...window.mergeFresh,repoErrors:['Unrelated repo read failed'],
+            prs:window.mergeFresh.prs.map(p=>p.id===1?{...p,currentTargetCommit:null,mergeCheckError:'Fixture ref read timed out'}:p)}});`);
+        assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false,
+          'A read-back timeout does not establish that the target commit changed');
+        await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,prs:window.mergeFresh.prs.map(p=>
+          p.id===1?{...p,error:'Fixture PR enrichment failed',lane:'waiting'}:p)}});`);
+        assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
+        await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,prs:window.mergeFresh.prs.map(p=>
+          p.id===1?{...p,targetRef:'',currentTargetCommit:null,mergeCheckError:'Fixture target ref missing'}:p)}});`);
+        assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
         const action = '[data-key="fixture:1"] .c-pr';
         const p = await elementPoint(action);
         await move(p.x, p.y);
@@ -501,18 +516,226 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /view filters/);
 
         await start();
+        await evaluate(`window.mergeFresh=structuredClone(S.snap);
+          onHostMessage({event:'snapshot',data:{...window.mergeFresh,defaultBranches:{}}});
+          window.mergeReply([], 'stale', "The repository's default branch could not be reverified. Refresh and rerun.", null);`);
+        await frame();
+        assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /could not be reverified/);
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+
+        await start();
+        await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,error:'Fixture refresh failed'}});
+          onHostMessage({event:'snapshot',data:{...window.mergeFresh,refreshing:true,error:'Fixture refresh failed'}});
+          window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Dashboard refresh failed.*Refresh/);
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+
+        for (const [field, order] of [
+          ['currentSourceCommit', ['fixture:2', 'fixture:1']], ['currentTargetCommit', ['fixture:2']],
+        ]) {
+          const publishWithoutHead = () => evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,
+            prs:window.mergeFresh.prs.map(p=>p.id===1?{...p,[${JSON.stringify(field)}]:null,mergeCheckError:'Fixture ref unavailable'}:p)}});`);
+          await publishWithoutHead();
+          await start();
+          await publishWithoutHead();
+          assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
+          await evaluate(`window.mergeReply(${JSON.stringify(order)});`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0,
+            `No ranks when ${field} was unavailable both at startup and at completion`);
+          assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /could not verify one or more PR or target revisions/);
+
+          await start();
+          await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});
+            window.mergeReply(${JSON.stringify(order)});`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), order.length, field);
+          await publishWithoutHead();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0,
+            `${field} recovered after startup but must remain observable to keep ranks`);
+          await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+        }
+
+        const publishTargetHeads = (base, id, read) => evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,
+          prs:window.mergeFresh.prs.map(p=>(${id ? `p.id===${id}` : 'p.id===1||p.id===2'})
+            ?{...p,currentTargetCommit:${JSON.stringify(base)},
+              currentTargetRead:${base === null ? 'null' : read ?? 'p.currentTargetRead'}}:p)}});`);
+        await publishTargetHeads(null);
+        await start();
+        await publishTargetHeads('a'.repeat(40));
         await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
         await frame();
         assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
+        await publishTargetHeads('c'.repeat(40), 1);
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0,
+          'A later target move must clear ranks even when every target head was unreadable at startup');
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /target branch moved to a different commit/);
+
+        for (const [atStart, latest, nativeBase, reason] of [
+          [null, 'c'.repeat(40), 'a'.repeat(40), /target branch moved to a different commit/],
+          [null, 'a'.repeat(40), null, /analysis did not report a verified target commit/i],
+          ['a'.repeat(40), 'a'.repeat(40), 'c'.repeat(40), /target branch moved to a different commit/],
+        ]) {
+          await publishTargetHeads(atStart);
+          await start();
+          await publishTargetHeads(latest);
+          assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1'],'complete','Synthetic fixture only.',${JSON.stringify(nativeBase)});`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
+          assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), reason);
+        }
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+
+        const siblingObservations = [];
+        for (const failedRead of [false, true]) {
+          await start();
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2,
+            'An unchanged cached sibling observation is not fresh target evidence');
+          if (failedRead) await publishTargetHeads(null, 6);
+          await publishTargetHeads('d'.repeat(40), 6, 3);
+          siblingObservations.push(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`));
+          await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+        }
+
+        await publishTargetHeads(null);
+        await start();
+        await publishTargetHeads('a'.repeat(40), null, 3);
+        await publishTargetHeads('c'.repeat(40), 6, 4);
+        // A later dashboard update can carry cached members plus a failed sibling read.
+        await publishTargetHeads(null, 6);
+        await publishTargetHeads('a'.repeat(40), 6, 3);
+        assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
+        await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        const ranksAfterReply = await evaluate(`document.querySelectorAll('[data-merge-rank]').length`);
+        assert.deepEqual([...siblingObservations, ranksAfterReply], [0, 0, 0],
+          'Fresh contradictory sibling reads invalidate ranks even at the same SHA, after a failed read, or before the native base arrives');
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /target branch moved to a different commit/);
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+
+        const selectRepo = async repo => {
+          await evaluate(`{const filter=document.querySelector('#repoFilter');
+            filter.value=${JSON.stringify(repo)};filter.dispatchEvent(new Event('change',{bubbles:true}));}`);
+          await frame();
+        };
+        await evaluate(`window.eligibilityBase={...window.mergeFresh,prs:window.mergeFresh.prs.map(p=>
+          p.id===4||p.id===5?{...p,lane:'blocked',mergeStatus:'conflicts'}:p)};
+          window.publishEligibility=(id,missingField)=>onHostMessage({event:'snapshot',data:{...window.eligibilityBase,
+            prs:window.eligibilityBase.prs.map(p=>p.id!==id?p:missingField
+              ?{...p,lane:'needsHuman',[missingField]:null,mergeCheckError:'Fixture ref unavailable'}
+              :{...p,lane:'needsHuman',mergeStatus:'succeeded'})}});
+          onHostMessage({event:'snapshot',data:window.eligibilityBase});`);
+        const observed = [];
+        for (const [id, repo, missingField] of [
+          [5, 'example/demo/shared name', 'currentSourceCommit'], [4, '', 'currentTargetCommit'],
+        ]) {
+          await selectRepo(repo);
+          await start();
+          await evaluate(`window.publishEligibility(${id},${JSON.stringify(missingField)});`);
+          const cancelled = await evaluate('window.mergeCancelled === window.mergeRequest.runId');
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+          await frame();
+          observed.push([id, cancelled, await evaluate(`document.querySelectorAll('[data-merge-rank]').length`)]);
+          await evaluate(`onHostMessage({event:'snapshot',data:window.eligibilityBase});`);
+        }
+        assert.deepEqual(observed, [[5, false, 0], [4, false, 0]],
+          'A same-repo or second-repo ref timeout must not cancel the run or allow unverifiable ranks');
+
+        for (const [id, repo, reason] of [
+          [5, 'example/demo/shared name', /eligible Needs Human PRs changed/], [4, '', /More than one repository/],
+        ]) {
+          await selectRepo(repo);
+          await start();
+          await evaluate(`window.publishEligibility(${id});`);
+          assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), true);
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
+          assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), reason);
+          await evaluate(`onHostMessage({event:'snapshot',data:window.eligibilityBase});`);
+        }
+        await selectRepo('example/demo/shared name');
+        await start();
+        await evaluate(`window.publishEligibility(4,'currentTargetCommit');window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2,
+          'An explicitly excluded repository does not invalidate ranks');
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+
+        for (const [field, value, reason] of [
+          ['currentSourceCommit', 'c'.repeat(40), /source commit for !1 changed/],
+          ['currentTargetCommit', 'c'.repeat(40), /target branch moved to a different commit/],
+          ['mergeOrderIteration', 3, /source revision for !1 changed/],
+          ['mergeStrategy', 'squash', /merge strategy for !1 changed/],
+        ]) {
+          await start();
+          await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,
+            prs:window.mergeFresh.prs.map(p=>p.id===1?{...p,[${JSON.stringify(field)}]:${JSON.stringify(value)}}:p)}});`);
+          assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), true, field);
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0, field);
+          assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), reason);
+          await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+        }
+
+        await start();
+        await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,
+          defaultBranches:{...window.mergeFresh.defaultBranches,'example/demo/shared name':'refs/heads/next'}}});
+          window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), true);
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /default branch changed/);
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+
+        await start();
+        await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,prs:window.mergeFresh.prs.map(p=>
+          p.id===3||p.id===4?{...p,currentTargetCommit:'e'.repeat(40),currentTargetRead:5}:p)}});`);
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
+        await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,prs:window.mergeFresh.prs.map(p=>
+          p.id===6?{...p,currentTargetCommit:'c'.repeat(40),currentTargetRead:3}:p)}});`);
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /target branch moved to a different commit/);
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+        await frame();
+
+        await start();
+        await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
+        await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,repoErrors:['Unrelated repo read failed'],
+          prs:window.mergeFresh.prs.map(p=>p.id===4?{...p,error:'Unrelated PR read failed'}:p)}});`);
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
+        await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,defaultBranches:{}}});`);
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /could not verify the repository's default branch/);
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+        await frame();
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0,
+          'A later successful dashboard read does not resurrect discarded ranks');
+
+        await start();
+        await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
         const stillOpen = await elementPoint(action);
         await move(stillOpen.x, stillOpen.y);
         await evaluate(`window.beforeMergeControl=document.querySelector('${action}');
-          setSnapshot({...S.snap,prs:S.snap.prs.filter(p=>p.id!==2).map(p=>({...p,currentTargetCommit:'c'.repeat(40)}))});`);
+          setSnapshot({...S.snap,prs:S.snap.prs.filter(p=>p.id!==2)});`);
         assert.equal(await evaluate(`document.querySelector('${action}')===window.beforeMergeControl &&
           document.querySelectorAll('[data-merge-rank]').length===0`), true);
         await move(10, 10); await frame();
         assert.deepEqual((await rows()).map(p => p[0]), unranked.map(p => p[0]).filter(key => key !== 'fixture:2'));
-        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /pinned revision changed/);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /eligible Needs Human PRs changed.*Refresh/);
         await evaluate(`{
           setSnapshot({...S.snap,defaultBranches:{'example/demo/shared name':'refs/heads/trunk'}});
           const filter=document.querySelector('#repoFilter');

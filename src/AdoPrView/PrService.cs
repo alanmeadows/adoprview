@@ -144,12 +144,12 @@ public sealed partial class PrService
         var prev = Current;
         try
         {
-            Publish(new Snapshot { Prs = prev.Prs, LastRefresh = prev.LastRefresh, Refreshing = true, Me = prev.Me, RepoErrors = prev.RepoErrors, MergeCheckStatus = prev.MergeCheckStatus, OrderRevision = prev.OrderRevision,
+            Publish(new Snapshot { Prs = prev.Prs, LastRefresh = prev.LastRefresh, Refreshing = true, Error = prev.Error, Me = prev.Me, RepoErrors = prev.RepoErrors, MergeCheckStatus = prev.MergeCheckStatus, OrderRevision = prev.OrderRevision,
                 Completed = prev.Completed, CompletedWarnings = prev.CompletedWarnings, DefaultBranches = prev.DefaultBranches });
             var settings = _store.Current;
             var repos = settings.Repos.ToList();
             var hidden = new HashSet<string>(settings.Hidden, StringComparer.OrdinalIgnoreCase);
-            var heads = new ConcurrentDictionary<string, Lazy<Task<string>>>(StringComparer.Ordinal);
+            var heads = new ConcurrentDictionary<string, Lazy<Task<MergeHeadRead>>>(StringComparer.Ordinal);
             var results = new ConcurrentBag<PrView>();
             var repoErrors = new ConcurrentBag<string>();
             var completed = new ConcurrentBag<CompletedPr>();
@@ -345,7 +345,7 @@ public sealed partial class PrService
         var list = Sort(current.Prs.Select(p => p.Key == updated.Key ? updated : p).Where(p => p.IsActive));
         var now = _time.GetUtcNow();
         var moved = ToCompleted(updated, now - CompletedWindow, now);
-        Publish(new Snapshot { Prs = list, LastRefresh = current.LastRefresh, Refreshing = current.Refreshing,
+        Publish(new Snapshot { Prs = list, LastRefresh = current.LastRefresh, Refreshing = current.Refreshing, Error = current.Error,
             Me = current.Me, RepoErrors = current.RepoErrors, MergeCheckStatus = MergeCheckSummary(list, scheduledMergeChecks), OrderRevision = current.OrderRevision,
             Completed = moved is null ? current.Completed : MergeCompleted(current.Completed.Append(moved), list),
             CompletedWarnings = current.CompletedWarnings, DefaultBranches = current.DefaultBranches });
@@ -428,7 +428,7 @@ public sealed partial class PrService
 
     // ------------------------------------------------------------ build view
 
-    async Task<PrView> BuildAsync(RepoRef repo, int prId, string meId, ConcurrentDictionary<string, Lazy<Task<string>>> heads, PopTarget? expected = null, Action? detailRead = null)
+    async Task<PrView> BuildAsync(RepoRef repo, int prId, string meId, ConcurrentDictionary<string, Lazy<Task<MergeHeadRead>>> heads, PopTarget? expected = null, Action? detailRead = null)
     {
         var api = Api(repo.Org, repo.Project);
         var prBase = $"{api}git/repositories/{Esc(repo.RepoId ?? repo.Repo)}/pullrequests/{prId}";

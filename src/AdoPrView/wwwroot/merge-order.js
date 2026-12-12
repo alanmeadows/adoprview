@@ -16,7 +16,7 @@ function mergeOrderScope(snapshot = S.pendingSnapshot || S.snap) {
     const repo = repoKey(p);
     const target = snapshot.defaultBranches?.[repo];
     if (!groups.has(repo)) groups.set(repo, {
-      label: `${p.repo} (${p.org} / ${p.project})`, target, prs: [], total: 0, nonDefault: 0, skipped: 0,
+      repo, label: `${p.repo} (${p.org} / ${p.project})`, target, prs: [], total: 0, nonDefault: 0, skipped: 0,
     });
     const group = groups.get(repo);
     group.total++;
@@ -36,21 +36,94 @@ function mergeOrderFilter() {
   return JSON.stringify([S.lane, S.scope, S.q, S.repo, s?.mergeOrderAllowValidation, s?.mergeOrderFallbackStrategy,
     s?.fixBackend, s?.fixBackend === 'wsl' ? s.wslDistro : null]);
 }
-function mergeOrderSignature(group) {
-  return JSON.stringify([group?.target, (group?.prs || []).map(p => [p.key, p.sourceBranch, p.targetRef,
-    p.mergeOrderSourceCommit, p.currentTargetCommit, p.mergeOrderIteration, p.mergeStrategy])
-    .sort((a, b) => a[0].localeCompare(b[0]))]);
+function mergeOrderMember(p) {
+  return {
+    project: p.projectId.toLowerCase(), repo: p.repoId.toLowerCase(), source: p.sourceBranch,
+    head: p.mergeOrderSourceCommit?.toLowerCase(), liveHead: p.currentSourceCommit?.toLowerCase(),
+    base: p.currentTargetCommit?.toLowerCase(), iteration: p.mergeOrderIteration, strategy: p.mergeStrategy || '',
+  };
+}
+
+function mergeOrderTargetRead(snapshot, run, latest = { sequence: 0, head: null }) {
+  for (const p of snapshot.prs) {
+    if (!p.error && p.currentTargetCommit && Number.isSafeInteger(p.currentTargetRead) &&
+        p.currentTargetRead > latest.sequence && p.targetRef === run.target && repoKey(p) === run.repo &&
+        p.repoId?.toLowerCase() === run.identity.repo && p.projectId?.toLowerCase() === run.identity.project)
+      latest = { sequence: p.currentTargetRead, head: p.currentTargetCommit.toLowerCase() };
+  }
+  return latest;
+}
+
+function mergeOrderFreshness(snapshot, run) {
+  const unavailable = reason => ({ reason, unavailable: true });
+  if (mergeOrderFilter() !== run.filter) return { reason: 'The view filters or analysis settings changed.' };
+  // Keep the newest successful shared-branch read, even if a later dashboard snapshot loses it.
+  run.targetRead = mergeOrderTargetRead(snapshot, run, run.targetRead);
+  if (snapshot.error) return unavailable('Dashboard refresh failed.');
+  const { groups, eligible } = mergeOrderScope(snapshot);
+  // A ref read failure can move a conflicted PR into Needs Human without confirming new eligibility.
+  const hasLiveHeads = p => p.currentSourceCommit && p.currentTargetCommit;
+  const multipleRepos = eligible.length > 1;
+  if (multipleRepos && eligible.some(([repo, group]) => repo !== run.repo && group.prs.some(hasLiveHeads)))
+    return { reason: 'More than one repository now has eligible PRs. Choose one in the repository filter.' };
+  const target = snapshot.defaultBranches?.[run.repo];
+  if (target && target !== run.target) return { reason: 'The repository’s default branch changed.' };
+
+  const members = new Map(groups.get(run.repo)?.prs.map(p => [p.key, p]));
+  const rows = new Map(snapshot.prs.map(p => [p.key, p]));
+  const unreadable = new Set();
+  const targetMoved = { reason: 'The target branch moved to a different commit.' };
+  let missing = multipleRepos;
+  for (const [key, before] of run.members) {
+    const pr = rows.get(key);
+    if (!pr) { missing = true; continue; }
+    if (!pr.targetRef || !pr.projectId || !pr.repoId || pr.error) {
+      unreadable.add(key);
+      missing = true;
+      continue;
+    }
+    const now = mergeOrderMember(pr);
+    if (repoKey(pr) !== run.repo || now.project !== before.project || now.repo !== before.repo)
+      return { reason: 'The selected repository identity changed.' };
+    if (pr.targetRef !== run.target) return { reason: `The target branch for !${pr.id} changed.` };
+    if (now.strategy !== before.strategy) return { reason: `The merge strategy for !${pr.id} changed.` };
+    const previousHead = before.liveHead || before.head;
+    if (now.liveHead && previousHead && now.liveHead !== previousHead)
+      return { reason: `The source commit for !${pr.id} changed.` };
+    const expectedBase = run.verifiedBase || before.base;
+    if (now.base && expectedBase && now.base !== expectedBase) return targetMoved;
+    if (!now.liveHead || !now.base) missing = true;
+    for (const field of ['source', 'head', 'iteration']) {
+      if (now[field] && before[field] && now[field] !== before[field])
+        return { reason: `The source revision for !${pr.id} changed.` };
+      if (Boolean(now[field]) !== Boolean(before[field])) missing = true;
+    }
+  }
+  const expectedBase = run.verifiedBase || run.base;
+  if (expectedBase && run.targetRead.head && run.targetRead.head !== expectedBase) return targetMoved;
+  if (!target) return unavailable("The dashboard could not verify the repository's default branch.");
+  const added = [...members.values()].filter(p => !run.members.has(p.key));
+  if (added.some(hasLiveHeads) ||
+      [...run.members.keys()].some(key => !members.has(key) && !unreadable.has(key)))
+    return { reason: 'The eligible Needs Human PRs changed.' };
+  return missing || added.length ? unavailable('The dashboard could not verify one or more PR or target revisions.') : null;
+}
+
+function invalidateMergeOrder(issue) {
+  const focus = document.activeElement === $('#mergeOrderStop') || document.activeElement === $('#mergeOrderClear');
+  if (S.lane !== 'needsHuman') MO.open = false;
+  clearMergeOrder(`${issue.reason} Refresh Needs Human (R), then select Analyze merge order again.`);
+  if (focus && MO.open) $('#mergeOrderToggle').focus();
+  S.rowsPending = true;
+  requestAnimationFrame(flushRowUpdates);
 }
 
 function mergeOrderObserve(snapshot) {
   if (!MO.run) return;
-  const changedFilter = mergeOrderFilter() !== MO.run.filter;
-  if (changedFilter || snapshot.error || mergeOrderSignature(mergeOrderScope(snapshot).selected) !== MO.run.signature) {
-    clearMergeOrder(changedFilter ? 'The view filters or analysis settings changed.' : 'The selected repository, default branch, or a pinned revision changed.');
-    if (S.lane !== 'needsHuman') MO.open = false;
-    S.rowsPending = true;
-    requestAnimationFrame(flushRowUpdates);
-  }
+  const issue = mergeOrderFreshness(snapshot, MO.run);
+  // An incomplete dashboard read is not proof of movement. Let native finish its own pin checks,
+  // but do not publish or keep verified ranks while the current dashboard inputs are unknown.
+  if (issue && (!issue.unavailable || MO.result?.status === 'complete')) invalidateMergeOrder(issue);
 }
 
 function clearMergeOrder(reason = '') {
@@ -161,13 +234,18 @@ function mergeOrderProgress(p) {
 
 async function startMergeOrder() {
   MO.open = true;
-  const scope = mergeOrderScope();
+  const snapshot = S.pendingSnapshot || S.snap;
+  const scope = mergeOrderScope(snapshot);
   if (MO.run?.running || MO.settling) return;
   const blocker = mergeOrderBlocker(scope);
   if (blocker) { MO.message = ''; renderMergeOrder(); return; }
   const group = scope.selected;
   clearMergeOrder();
-  const run = { id: crypto.randomUUID(), filter: mergeOrderFilter(), signature: mergeOrderSignature(group), running: true };
+  const members = new Map(group.prs.map(p => [p.key, mergeOrderMember(p)]));
+  const run = { id: crypto.randomUUID(), filter: mergeOrderFilter(), repo: group.repo, target: group.target,
+    identity: members.values().next().value, base: [...members.values()].find(member => member.base)?.base,
+    members, running: true };
+  run.targetRead = { sequence: mergeOrderTargetRead(snapshot, run).sequence, head: null };
   MO.run = run;
   MO.message = 'Starting merge-order analysis…';
   renderMergeOrder();
@@ -177,8 +255,20 @@ async function startMergeOrder() {
     const result = await rpc('analyzeMergeOrder', {
       runId: run.id, lane: S.lane, scope: S.scope, query: S.q, repo: S.repo, keys: group.prs.map(p => p.key),
     });
-    mergeOrderObserve(S.pendingSnapshot || S.snap);
     if (MO.run !== run || result.runId !== run.id) return;
+    run.running = false;
+    if (result.status === 'complete' && result.order.length) {
+      if (typeof result.base !== 'string' || !/^[a-f0-9]{40}$/i.test(result.base)) {
+        invalidateMergeOrder({ reason: 'The analysis did not report a verified target commit.' });
+        return;
+      }
+      run.verifiedBase = result.base.toLowerCase();
+    }
+    const issue = mergeOrderFreshness(S.pendingSnapshot || S.snap, run);
+    if (issue && (!issue.unavailable || result.status === 'complete')) {
+      invalidateMergeOrder(issue);
+      return;
+    }
     MO.result = result;
     if (result.status === 'complete')
       result.order.forEach((k, i) => mergeOrderRanks.set(k, i + 1));
