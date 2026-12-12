@@ -88,7 +88,8 @@ function mergeOrderFreshness(snapshot, run) {
     const previousHead = before.liveHead || before.head;
     if (now.liveHead && previousHead && now.liveHead !== previousHead)
       return { reason: `The source commit for !${pr.id} changed.` };
-    if (now.base && before.base && now.base !== before.base) return targetMoved;
+    const expectedBase = run.verifiedBase || before.base;
+    if (now.base && expectedBase && now.base !== expectedBase) return targetMoved;
     if (!now.liveHead || !now.base) missing = true;
     for (const field of ['source', 'head', 'iteration']) {
       if (now[field] && before[field] && now[field] !== before[field])
@@ -97,8 +98,9 @@ function mergeOrderFreshness(snapshot, run) {
     }
   }
   // A single-PR refresh can observe the shared branch moving before it updates any member.
+  const expectedBase = run.verifiedBase || run.base;
   for (const [key, head] of mergeOrderTargetHeads(snapshot, run)) {
-    if (run.base && head !== run.base && head !== run.targetHeads.get(key)) return targetMoved;
+    if (expectedBase && head !== expectedBase && head !== run.targetHeads.get(key)) return targetMoved;
     run.targetHeads.set(key, head);
   }
   if (!target) return unavailable("The dashboard could not verify the repository's default branch.");
@@ -257,6 +259,13 @@ async function startMergeOrder() {
     });
     if (MO.run !== run || result.runId !== run.id) return;
     run.running = false;
+    if (result.status === 'complete' && result.order.length) {
+      if (typeof result.base !== 'string' || !/^[a-f0-9]{40}$/i.test(result.base)) {
+        invalidateMergeOrder({ reason: 'The analysis did not report a verified target commit.' });
+        return;
+      }
+      run.verifiedBase = result.base.toLowerCase();
+    }
     const issue = mergeOrderFreshness(S.pendingSnapshot || S.snap, run);
     if (issue && (!issue.unavailable || result.status === 'complete')) {
       invalidateMergeOrder(issue);

@@ -426,8 +426,8 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
           window.MockHost.rpc=(method,p)=>{
             if(method==='analyzeMergeOrder'){
               window.mergeRequest=p;
-              return new Promise(resolve=>{window.mergeReply=(order,status='complete',detail='Synthetic fixture only.')=>
-                resolve({runId:p.runId,status,planner:'fallback',order,detail,rows:p.keys.map(key=>({key,detail:'Synthetic validation'}))});});
+              return new Promise(resolve=>{window.mergeReply=(order,status='complete',detail='Synthetic fixture only.',base='a'.repeat(40))=>
+                resolve({runId:p.runId,status,planner:'fallback',base,order,detail,rows:p.keys.map(key=>({key,detail:'Synthetic validation'}))});});
             }
             if(method==='cancelMergeOrder'){window.mergeCancelled=p.runId;return Promise.resolve({cancelled:true});}
             return window.mergeOrderRpc(method,p);
@@ -517,7 +517,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await start();
         await evaluate(`window.mergeFresh=structuredClone(S.snap);
           onHostMessage({event:'snapshot',data:{...window.mergeFresh,defaultBranches:{}}});
-          window.mergeReply([], 'stale', "The repository's default branch could not be reverified. Refresh and rerun.");`);
+          window.mergeReply([], 'stale', "The repository's default branch could not be reverified. Refresh and rerun.", null);`);
         await frame();
         assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
         assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /could not be reverified/);
@@ -558,6 +558,36 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
             `${field} recovered after startup but must remain observable to keep ranks`);
           await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
         }
+
+        const publishTargetHeads = (base, id) => evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,
+          prs:window.mergeFresh.prs.map(p=>(${id ? `p.id===${id}` : 'p.id===1||p.id===2'})
+            ?{...p,currentTargetCommit:${JSON.stringify(base)}}:p)}});`);
+        await publishTargetHeads(null);
+        await start();
+        await publishTargetHeads('a'.repeat(40));
+        await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
+        await publishTargetHeads('c'.repeat(40), 1);
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0,
+          'A later target move must clear ranks even when every target head was unreadable at startup');
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /target branch moved to a different commit/);
+
+        for (const [atStart, latest, nativeBase, reason] of [
+          [null, 'c'.repeat(40), 'a'.repeat(40), /target branch moved to a different commit/],
+          [null, 'a'.repeat(40), null, /analysis did not report a verified target commit/i],
+          ['a'.repeat(40), 'a'.repeat(40), 'c'.repeat(40), /target branch moved to a different commit/],
+        ]) {
+          await publishTargetHeads(atStart);
+          await start();
+          await publishTargetHeads(latest);
+          assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1'],'complete','Synthetic fixture only.',${JSON.stringify(nativeBase)});`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
+          assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), reason);
+        }
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
 
         const selectRepo = async repo => {
           await evaluate(`{const filter=document.querySelector('#repoFilter');
