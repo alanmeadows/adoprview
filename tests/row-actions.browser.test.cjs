@@ -533,27 +533,31 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /Dashboard refresh failed.*Refresh/);
         await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
 
-        const publishWithoutSourceHead = () => evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,
-          prs:window.mergeFresh.prs.map(p=>p.id===1?{...p,currentSourceCommit:null,mergeCheckError:'Fixture source ref unavailable'}:p)}});`);
-        await publishWithoutSourceHead();
-        await start();
-        await publishWithoutSourceHead();
-        assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
-        await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
-        await frame();
-        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0,
-          'No ranks when the live source head was unavailable both at startup and at completion');
-        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /could not verify one or more PR or target revisions/);
+        for (const [field, order] of [
+          ['currentSourceCommit', ['fixture:2', 'fixture:1']], ['currentTargetCommit', ['fixture:2']],
+        ]) {
+          const publishWithoutHead = () => evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,
+            prs:window.mergeFresh.prs.map(p=>p.id===1?{...p,[${JSON.stringify(field)}]:null,mergeCheckError:'Fixture ref unavailable'}:p)}});`);
+          await publishWithoutHead();
+          await start();
+          await publishWithoutHead();
+          assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
+          await evaluate(`window.mergeReply(${JSON.stringify(order)});`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0,
+            `No ranks when ${field} was unavailable both at startup and at completion`);
+          assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /could not verify one or more PR or target revisions/);
 
-        await start();
-        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});
-          window.mergeReply(['fixture:2','fixture:1']);`);
-        await frame();
-        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
-        await publishWithoutSourceHead();
-        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0,
-          'A source head that recovered after startup must remain observable to keep ranks');
-        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+          await start();
+          await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});
+            window.mergeReply(${JSON.stringify(order)});`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), order.length, field);
+          await publishWithoutHead();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0,
+            `${field} recovered after startup but must remain observable to keep ranks`);
+          await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+        }
 
         const selectRepo = async repo => {
           await evaluate(`{const filter=document.querySelector('#repoFilter');
