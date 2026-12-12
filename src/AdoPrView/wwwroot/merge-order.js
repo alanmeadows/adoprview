@@ -85,7 +85,7 @@ function mergeOrderFreshness(snapshot, run) {
     const previousHead = before.liveHead || before.head;
     if (now.liveHead && previousHead && now.liveHead !== previousHead)
       return { reason: `The source commit for !${pr.id} changed.` };
-    if (before.liveHead && !now.liveHead) missing = true;
+    if (!now.liveHead) missing = true;
     for (const field of ['source', 'head', 'base', 'iteration']) {
       if (now[field] && before[field] && now[field] !== before[field])
         return field === 'base' ? targetMoved : { reason: `The source revision for !${pr.id} changed.` };
