@@ -61,6 +61,7 @@ public sealed class PrView
     internal string? MergeEvaluationId { get; set; }
     public string? CurrentSourceCommit { get; internal set; }
     public string? CurrentTargetCommit { get; set; }
+    public long? CurrentTargetRead { get; internal set; }
     public string? MergeOrderSourceCommit { get; init; }
     public int? MergeOrderIteration { get; init; }
     public string TargetRef { get; init; } = "";

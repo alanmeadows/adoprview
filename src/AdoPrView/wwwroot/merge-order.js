@@ -44,19 +44,21 @@ function mergeOrderMember(p) {
   };
 }
 
-function mergeOrderTargetHeads(snapshot, run) {
-  const heads = new Map();
+function mergeOrderTargetRead(snapshot, run, latest = { sequence: 0, head: null }) {
   for (const p of snapshot.prs) {
-    if (!p.error && p.currentTargetCommit && p.targetRef === run.target && repoKey(p) === run.repo &&
+    if (!p.error && p.currentTargetCommit && Number.isSafeInteger(p.currentTargetRead) &&
+        p.currentTargetRead > latest.sequence && p.targetRef === run.target && repoKey(p) === run.repo &&
         p.repoId?.toLowerCase() === run.identity.repo && p.projectId?.toLowerCase() === run.identity.project)
-      heads.set(p.key, p.currentTargetCommit.toLowerCase());
+      latest = { sequence: p.currentTargetRead, head: p.currentTargetCommit.toLowerCase() };
   }
-  return heads;
+  return latest;
 }
 
 function mergeOrderFreshness(snapshot, run) {
   const unavailable = reason => ({ reason, unavailable: true });
   if (mergeOrderFilter() !== run.filter) return { reason: 'The view filters or analysis settings changed.' };
+  // Keep the newest successful shared-branch read, even if a later dashboard snapshot loses it.
+  run.targetRead = mergeOrderTargetRead(snapshot, run, run.targetRead);
   if (snapshot.error) return unavailable('Dashboard refresh failed.');
   const { groups, eligible } = mergeOrderScope(snapshot);
   // A ref read failure can move a conflicted PR into Needs Human without confirming new eligibility.
@@ -97,12 +99,8 @@ function mergeOrderFreshness(snapshot, run) {
       if (Boolean(now[field]) !== Boolean(before[field])) missing = true;
     }
   }
-  // A single-PR refresh can observe the shared branch moving before it updates any member.
   const expectedBase = run.verifiedBase || run.base;
-  for (const [key, head] of mergeOrderTargetHeads(snapshot, run)) {
-    if (expectedBase && head !== expectedBase && head !== run.targetHeads.get(key)) return targetMoved;
-    run.targetHeads.set(key, head);
-  }
+  if (expectedBase && run.targetRead.head && run.targetRead.head !== expectedBase) return targetMoved;
   if (!target) return unavailable("The dashboard could not verify the repository's default branch.");
   const added = [...members.values()].filter(p => !run.members.has(p.key));
   if (added.some(hasLiveHeads) ||
@@ -247,7 +245,7 @@ async function startMergeOrder() {
   const run = { id: crypto.randomUUID(), filter: mergeOrderFilter(), repo: group.repo, target: group.target,
     identity: members.values().next().value, base: [...members.values()].find(member => member.base)?.base,
     members, running: true };
-  run.targetHeads = mergeOrderTargetHeads(snapshot, run);
+  run.targetRead = { sequence: mergeOrderTargetRead(snapshot, run).sequence, head: null };
   MO.run = run;
   MO.message = 'Starting merge-order analysis…';
   renderMergeOrder();

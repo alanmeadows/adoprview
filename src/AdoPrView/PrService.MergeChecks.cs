@@ -9,6 +9,7 @@ public sealed partial class PrService
     const int MergeAttemptsPerRevision = 2;
     readonly record struct MergePins(string Source, string Target);
     readonly record struct MergeObservation(string Status, MergePins? Pins, string? EvaluationId);
+    readonly record struct MergeHeadRead(string Commit, long Sequence);
 
     sealed class MergeCheck
     {
@@ -24,6 +25,7 @@ public sealed partial class PrService
 
     readonly Dictionary<string, MergeCheck> _mergeChecks = new(StringComparer.OrdinalIgnoreCase);
     long _mergeForce;
+    long _mergeHeadRead;
 
     static bool MergeRestartDeferred(string status) => status is "queued" or "notSet";
     static bool TerminalMerge(string status) => status is "succeeded" or "conflicts" or "failure" or "rejectedByPolicy";
@@ -67,15 +69,17 @@ public sealed partial class PrService
         return gate with { Detail = string.Join(" ", details.Where(s => !string.IsNullOrEmpty(s))) };
     }
 
-    Task<string> CachedMergeHead(string api, string repoId, string branchRef,
-        ConcurrentDictionary<string, Lazy<Task<string>>> heads) =>
-        heads.GetOrAdd($"{api}{repoId}/{branchRef}", _ => new(() => GetHeadAsync(api, repoId, branchRef))).Value;
+    Task<MergeHeadRead> CachedMergeHead(string api, string repoId, string branchRef,
+        ConcurrentDictionary<string, Lazy<Task<MergeHeadRead>>> heads) =>
+        heads.GetOrAdd($"{api}{repoId}/{branchRef}", _ => new(async () =>
+            new(await GetHeadAsync(api, repoId, branchRef), Interlocked.Increment(ref _mergeHeadRead)))).Value;
 
-    async Task ReadMergeHeadsAsync(PrView pr, JsonNode json, ConcurrentDictionary<string, Lazy<Task<string>>> heads)
+    async Task ReadMergeHeadsAsync(PrView pr, JsonNode json, ConcurrentDictionary<string, Lazy<Task<MergeHeadRead>>> heads)
     {
         var targetRef = S(json["targetRefName"]);
         var sourceRef = S(json["sourceRefName"]);
         pr.CurrentSourceCommit = pr.CurrentTargetCommit = pr.MergeCheckError = null;
+        pr.CurrentTargetRead = null;
         if (targetRef != pr.TargetRef || Branch(sourceRef) != pr.SourceBranch)
         {
             pr.MergeCheckError = "PR branches changed; refresh the PR before re-checking its merge preview.";
@@ -91,14 +95,15 @@ public sealed partial class PrService
             ? ReadHead("source", api, pr.RepoId, sourceRef)
             : !string.IsNullOrEmpty(forkProject) && !string.IsNullOrEmpty(forkId)
                 ? ReadHead("source", Api(pr.Org, forkProject), forkId, sourceRef)
-                : Task.FromResult<(string? Head, string? Error)>((null, "Cannot verify merge source: ADO did not identify the fork repository and project."));
+                : Task.FromResult<(MergeHeadRead? Head, string? Error)>((null, "Cannot verify merge source: ADO did not identify the fork repository and project."));
         var (targetHead, targetError) = await target;
         var (sourceHead, sourceError) = await source;
-        pr.CurrentTargetCommit = targetHead;
-        pr.CurrentSourceCommit = sourceHead;
+        pr.CurrentTargetCommit = targetHead?.Commit;
+        pr.CurrentTargetRead = targetHead?.Sequence;
+        pr.CurrentSourceCommit = sourceHead?.Commit;
         pr.MergeCheckError = sourceError is null ? targetError : targetError is null ? sourceError : $"{targetError} {sourceError}";
 
-        async Task<(string? Head, string? Error)> ReadHead(string side, string branchApi, string repoId, string branchRef)
+        async Task<(MergeHeadRead? Head, string? Error)> ReadHead(string side, string branchApi, string repoId, string branchRef)
         {
             try { return (await CachedMergeHead(branchApi, repoId, branchRef, heads), null); }
             catch (Exception ex) { return (null, $"Cannot verify merge {side}: {ex.Message}"); }
@@ -291,6 +296,7 @@ public sealed partial class PrService
         {
             pr.MergeCheckError = $"ADO accepted the merge re-check, but PR read-back failed: {ex.Message}.";
             pr.CurrentSourceCommit = pr.CurrentTargetCommit = null;
+            pr.CurrentTargetRead = null;
             return new(true, pr.MergeCheckError);
         }
         ApplyMergeCheckState(pr);

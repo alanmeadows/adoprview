@@ -149,7 +149,7 @@ public sealed partial class PrService
             var settings = _store.Current;
             var repos = settings.Repos.ToList();
             var hidden = new HashSet<string>(settings.Hidden, StringComparer.OrdinalIgnoreCase);
-            var heads = new ConcurrentDictionary<string, Lazy<Task<string>>>(StringComparer.Ordinal);
+            var heads = new ConcurrentDictionary<string, Lazy<Task<MergeHeadRead>>>(StringComparer.Ordinal);
             var results = new ConcurrentBag<PrView>();
             var repoErrors = new ConcurrentBag<string>();
             var completed = new ConcurrentBag<CompletedPr>();
@@ -428,7 +428,7 @@ public sealed partial class PrService
 
     // ------------------------------------------------------------ build view
 
-    async Task<PrView> BuildAsync(RepoRef repo, int prId, string meId, ConcurrentDictionary<string, Lazy<Task<string>>> heads, PopTarget? expected = null, Action? detailRead = null)
+    async Task<PrView> BuildAsync(RepoRef repo, int prId, string meId, ConcurrentDictionary<string, Lazy<Task<MergeHeadRead>>> heads, PopTarget? expected = null, Action? detailRead = null)
     {
         var api = Api(repo.Org, repo.Project);
         var prBase = $"{api}git/repositories/{Esc(repo.RepoId ?? repo.Repo)}/pullrequests/{prId}";

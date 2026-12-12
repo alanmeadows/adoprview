@@ -414,14 +414,15 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
             id,key:'fixture:'+id,org:'example',project:'Demo',projectId:'00000000-0000-0000-0000-000000000001',
             repo:'Shared Name',repoId,title:'Synthetic fixture '+id,isDraft:false,isIgnoredDraft:false,isHidden:false,
             isActive:true,error:null,lane:'needsHuman',targetBranch:target,targetRef:'refs/heads/'+target,
-            currentTargetCommit:'a'.repeat(40),currentSourceCommit:String(id).padStart(40,'b'),mergeOrderSourceCommit:String(id).padStart(40,'b'),
+            currentTargetCommit:'a'.repeat(40),currentTargetRead:target==='trunk'?2:1,
+            currentSourceCommit:String(id).padStart(40,'b'),mergeOrderSourceCommit:String(id).padStart(40,'b'),
             mergeOrderIteration:2,mergeStrategy:'',updated:'2026-01-01T00:00:00Z'});
           S.settings={...S.settings,ignoreDrafts:false,mergeOrderAllowValidation:true};
           setSnapshot({...S.snap,orderRevision:(S.snap.orderRevision||0)+1,
             defaultBranches:{'example/demo/shared name':'refs/heads/trunk','example/other demo/shared name':'refs/heads/main'},
             prs:[member(1),member(2),member(3,'next'),{...member(4,'main','00000000-0000-0000-0000-000000000003'),
               project:'Other Demo',projectId:'00000000-0000-0000-0000-000000000004'},member(5),
-              {...member(6),isDraft:true,currentTargetCommit:'d'.repeat(40)}]});
+              {...member(6),isDraft:true,currentTargetCommit:'d'.repeat(40),currentTargetRead:1}]});
           window.mergeOrderRpc=window.MockHost.rpc;
           window.MockHost.rpc=(method,p)=>{
             if(method==='analyzeMergeOrder'){
@@ -559,9 +560,10 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
           await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
         }
 
-        const publishTargetHeads = (base, id) => evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,
+        const publishTargetHeads = (base, id, read) => evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,
           prs:window.mergeFresh.prs.map(p=>(${id ? `p.id===${id}` : 'p.id===1||p.id===2'})
-            ?{...p,currentTargetCommit:${JSON.stringify(base)}}:p)}});`);
+            ?{...p,currentTargetCommit:${JSON.stringify(base)},
+              currentTargetRead:${base === null ? 'null' : read ?? 'p.currentTargetRead'}}:p)}});`);
         await publishTargetHeads(null);
         await start();
         await publishTargetHeads('a'.repeat(40));
@@ -587,6 +589,35 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
           assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
           assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), reason);
         }
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+
+        const siblingObservations = [];
+        for (const failedRead of [false, true]) {
+          await start();
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2,
+            'An unchanged cached sibling observation is not fresh target evidence');
+          if (failedRead) await publishTargetHeads(null, 6);
+          await publishTargetHeads('d'.repeat(40), 6, 3);
+          siblingObservations.push(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`));
+          await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+        }
+
+        await publishTargetHeads(null);
+        await start();
+        await publishTargetHeads('a'.repeat(40), null, 3);
+        await publishTargetHeads('c'.repeat(40), 6, 4);
+        // A later dashboard update can carry cached members plus a failed sibling read.
+        await publishTargetHeads(null, 6);
+        await publishTargetHeads('a'.repeat(40), 6, 3);
+        assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
+        await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        const ranksAfterReply = await evaluate(`document.querySelectorAll('[data-merge-rank]').length`);
+        assert.deepEqual([...siblingObservations, ranksAfterReply], [0, 0, 0],
+          'Fresh contradictory sibling reads invalidate ranks even at the same SHA, after a failed read, or before the native base arrives');
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /target branch moved to a different commit/);
         await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
 
         const selectRepo = async repo => {
@@ -669,10 +700,10 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
         await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
         await frame();
         await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,prs:window.mergeFresh.prs.map(p=>
-          p.id===3||p.id===4?{...p,currentTargetCommit:'e'.repeat(40)}:p)}});`);
+          p.id===3||p.id===4?{...p,currentTargetCommit:'e'.repeat(40),currentTargetRead:5}:p)}});`);
         assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2);
         await evaluate(`onHostMessage({event:'snapshot',data:{...window.mergeFresh,prs:window.mergeFresh.prs.map(p=>
-          p.id===6?{...p,currentTargetCommit:'c'.repeat(40)}:p)}});`);
+          p.id===6?{...p,currentTargetCommit:'c'.repeat(40),currentTargetRead:3}:p)}});`);
         assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
         assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /target branch moved to a different commit/);
         await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);

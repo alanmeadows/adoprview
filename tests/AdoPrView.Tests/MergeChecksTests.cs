@@ -843,6 +843,37 @@ static class MergeChecksTests
                 "The dashboard did not receive the updated live head from the re-check");
         });
 
+        await test("merge order target read provenance follows successful ref reads, not snapshot updates", async () =>
+        {
+            using var f = new Fixture();
+            var first = f.Add();
+            var second = f.Add(id: 2);
+            await f.Service.RefreshAsync();
+            var initial = f.View(first).CurrentTargetRead;
+            Check(initial is > 0 && f.View(second).CurrentTargetRead == initial, "Shared target ref read did not share provenance");
+            f.Service.ApplyMonitoringSettings();
+            Check(f.View(first).CurrentTargetRead == initial, "Republishing a snapshot invented a target read");
+
+            await f.Service.RefreshOneAsync(second.Key);
+            var reread = f.View(second).CurrentTargetRead;
+            Check(reread > initial && f.View(second).CurrentTargetCommit == Fixture.Old &&
+                f.View(first).CurrentTargetRead == initial, "A same-commit single-PR read was not distinguished from cached heads");
+            f.HeadFailure = HttpStatusCode.Forbidden;
+            await f.Service.RefreshOneAsync(second.Key);
+            Check(f.View(second).CurrentTargetCommit is null && f.View(second).CurrentTargetRead is null,
+                "A failed ref read retained target evidence");
+
+            f.HeadFailure = null;
+            await f.Service.RestartMergeAsync(second.Key);
+            string? message = null;
+            var bridge = new Bridge(f.Service, f.Store, json => { message = json; return Task.CompletedTask; }, _ => { });
+            await bridge.PushSnapshotAsync(f.Service.Current);
+            var row = JsonNode.Parse(message!)!["data"]!["prs"]!.AsArray().Single(p => p!["id"]!.GetValue<int>() == second.Id)!;
+            Check(row["currentTargetRead"]!.GetValue<long>() > reread &&
+                row["currentTargetCommit"]!.GetValue<string>() == Fixture.Old,
+                "The dashboard did not receive new provenance for the recovered same-commit re-check");
+        });
+
         await test("merge order dashboard refresh failures persist until a full refresh completes", async () =>
         {
             using var f = new Fixture();
