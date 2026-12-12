@@ -555,6 +555,55 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
           'A source head that recovered after startup must remain observable to keep ranks');
         await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
 
+        const selectRepo = async repo => {
+          await evaluate(`{const filter=document.querySelector('#repoFilter');
+            filter.value=${JSON.stringify(repo)};filter.dispatchEvent(new Event('change',{bubbles:true}));}`);
+          await frame();
+        };
+        await evaluate(`window.eligibilityBase={...window.mergeFresh,prs:window.mergeFresh.prs.map(p=>
+          p.id===4||p.id===5?{...p,lane:'blocked',mergeStatus:'conflicts'}:p)};
+          window.publishEligibility=(id,missingField)=>onHostMessage({event:'snapshot',data:{...window.eligibilityBase,
+            prs:window.eligibilityBase.prs.map(p=>p.id!==id?p:missingField
+              ?{...p,lane:'needsHuman',[missingField]:null,mergeCheckError:'Fixture ref unavailable'}
+              :{...p,lane:'needsHuman',mergeStatus:'succeeded'})}});
+          onHostMessage({event:'snapshot',data:window.eligibilityBase});`);
+        const observed = [];
+        for (const [id, repo, missingField] of [
+          [5, 'example/demo/shared name', 'currentSourceCommit'], [4, '', 'currentTargetCommit'],
+        ]) {
+          await selectRepo(repo);
+          await start();
+          await evaluate(`window.publishEligibility(${id},${JSON.stringify(missingField)});`);
+          const cancelled = await evaluate('window.mergeCancelled === window.mergeRequest.runId');
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+          await frame();
+          observed.push([id, cancelled, await evaluate(`document.querySelectorAll('[data-merge-rank]').length`)]);
+          await evaluate(`onHostMessage({event:'snapshot',data:window.eligibilityBase});`);
+        }
+        assert.deepEqual(observed, [[5, false, 0], [4, false, 0]],
+          'A same-repo or second-repo ref timeout must not cancel the run or allow unverifiable ranks');
+
+        for (const [id, repo, reason] of [
+          [5, 'example/demo/shared name', /eligible Needs Human PRs changed/], [4, '', /More than one repository/],
+        ]) {
+          await selectRepo(repo);
+          await start();
+          await evaluate(`window.publishEligibility(${id});`);
+          assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), true);
+          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
+          await frame();
+          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
+          assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), reason);
+          await evaluate(`onHostMessage({event:'snapshot',data:window.eligibilityBase});`);
+        }
+        await selectRepo('example/demo/shared name');
+        await start();
+        await evaluate(`window.publishEligibility(4,'currentTargetCommit');window.mergeReply(['fixture:2','fixture:1']);`);
+        await frame();
+        assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 2,
+          'An explicitly excluded repository does not invalidate ranks');
+        await evaluate(`onHostMessage({event:'snapshot',data:window.mergeFresh});`);
+
         for (const [field, value, reason] of [
           ['currentSourceCommit', 'c'.repeat(40), /source commit for !1 changed/],
           ['currentTargetCommit', 'c'.repeat(40), /target branch moved to a different commit/],

@@ -59,16 +59,19 @@ function mergeOrderFreshness(snapshot, run) {
   if (mergeOrderFilter() !== run.filter) return { reason: 'The view filters or analysis settings changed.' };
   if (snapshot.error) return unavailable('Dashboard refresh failed.');
   const { groups, eligible } = mergeOrderScope(snapshot);
-  if (eligible.length > 1)
+  // A ref read failure can move a conflicted PR into Needs Human without confirming new eligibility.
+  const hasLiveHeads = p => p.currentSourceCommit && p.currentTargetCommit;
+  const multipleRepos = eligible.length > 1;
+  if (multipleRepos && eligible.some(([repo, group]) => repo !== run.repo && group.prs.some(hasLiveHeads)))
     return { reason: 'More than one repository now has eligible PRs. Choose one in the repository filter.' };
   const target = snapshot.defaultBranches?.[run.repo];
   if (target && target !== run.target) return { reason: 'The repository’s default branch changed.' };
 
-  const members = new Set(groups.get(run.repo)?.prs.map(p => p.key));
+  const members = new Map(groups.get(run.repo)?.prs.map(p => [p.key, p]));
   const rows = new Map(snapshot.prs.map(p => [p.key, p]));
   const unreadable = new Set();
   const targetMoved = { reason: 'The target branch moved to a different commit.' };
-  let missing = false;
+  let missing = multipleRepos;
   for (const [key, before] of run.members) {
     const pr = rows.get(key);
     if (!pr) { missing = true; continue; }
@@ -98,10 +101,11 @@ function mergeOrderFreshness(snapshot, run) {
     run.targetHeads.set(key, head);
   }
   if (!target) return unavailable("The dashboard could not verify the repository's default branch.");
-  if ([...members].some(key => !run.members.has(key)) ||
+  const added = [...members.values()].filter(p => !run.members.has(p.key));
+  if (added.some(hasLiveHeads) ||
       [...run.members.keys()].some(key => !members.has(key) && !unreadable.has(key)))
     return { reason: 'The eligible Needs Human PRs changed.' };
-  return missing ? unavailable('The dashboard could not verify one or more PR or target revisions.') : null;
+  return missing || added.length ? unavailable('The dashboard could not verify one or more PR or target revisions.') : null;
 }
 
 function invalidateMergeOrder(issue) {
