@@ -372,6 +372,89 @@ internal static class NativeFixStartTests
             }
         });
 
+        await test("Native Fix deployment diagnostics persist safe stages and codes before any worktree or task", async () =>
+        {
+            await using var fixture = await LocalSource.Create();
+            var beforeWorktrees = await Command(fixture.Root, "worktree", "list", "--porcelain");
+            foreach (var failure in new[] { "runtime-json", "deps-json", "runtime-shape", "deps-shape",
+                "blocked-supervisors", "locked-payload", "blocked-native" })
+            {
+                var app = Path.Combine(fixture.DirectoryPath, "private app " + failure);
+                CopyPayload(Path.Combine(AppContext.BaseDirectory, "FixSupervisor"), app);
+                var payload = Path.Combine(app, "FixSupervisor");
+                var state = Path.Combine(fixture.DirectoryPath, "state-" + failure);
+                var expectedStage = failure switch
+                {
+                    "runtime-json" or "runtime-shape" => "read-runtime-config",
+                    "deps-json" or "deps-shape" => "read-dependency-manifest",
+                    "blocked-supervisors" => "create-supervisors-directory",
+                    "locked-payload" => "inventory-and-hash-payload",
+                    _ => "preparation"
+                };
+                if (failure.EndsWith("-json"))
+                    File.WriteAllText(Path.Combine(payload, failure == "runtime-json"
+                        ? "AdoPrView.FixSupervisor.runtimeconfig.json" : "AdoPrView.FixSupervisor.deps.json"),
+                        """{"SENSITIVE-PROMPT-TOKEN-PRIVATE-PATH":""");
+                if (failure == "runtime-shape")
+                    File.WriteAllText(Path.Combine(payload, "AdoPrView.FixSupervisor.runtimeconfig.json"), """{"runtimeOptions":42}""");
+                if (failure == "deps-shape")
+                    File.WriteAllText(Path.Combine(payload, "AdoPrView.FixSupervisor.deps.json"), "{}");
+                Directory.CreateDirectory(state);
+                if (failure is "blocked-supervisors" or "blocked-native")
+                    File.WriteAllText(Path.Combine(state, failure == "blocked-native" ? "native" : "supervisors"), "preserve this obstacle");
+                using var held = failure == "locked-payload"
+                    ? new FileStream(Path.Combine(payload, "AdoPrView.FixSupervisor.dll"), FileMode.Open, FileAccess.Read, FileShare.None)
+                    : null;
+                string id, error;
+                var launches = 0;
+                await using (var service = fixture.Service(state))
+                {
+                    service.NativeSupervisorAppDirectoryForTests = app;
+                    service.NativeLauncherForTests = _ => launches++;
+                    var started = service.Start(fixture.Request(prompt: "SENSITIVE-PROMPT-TOKEN-PRIVATE-PATH"));
+                    id = started.RunId;
+                    await Until(() => service.Get(id)!.Status == "failed");
+                    var failed = service.Get(id)!;
+                    error = failed.Error!;
+                    var type = failure switch
+                    {
+                        "runtime-json" or "deps-json" => "Json",
+                        "runtime-shape" => "InvalidOperationException",
+                        "deps-shape" => "KeyNotFoundException",
+                        _ => "IOException"
+                    };
+                    Check(failed is { MayBeRunning: false, WorktreePath: null, WorktreeStatus: "not-created" } &&
+                        error.Contains(expectedStage) && error.Contains(type) && error.Contains("HRESULT 0x"),
+                        "Native failure lost its safe stage/type/code or claimed a worktree/task: " + error);
+                    Check(!error.Contains("SENSITIVE") && !error.Contains(fixture.DirectoryPath) &&
+                        !error.Contains("offline-org") && !error.Contains("refs/heads/source"),
+                        "Private exception/prompt/path/PR data leaked into shareable error");
+                    if (failure is "blocked-supervisors" or "blocked-native")
+                        Check(error.Contains("0x800700B7") && error.Contains("already exists") &&
+                            File.ReadAllText(Path.Combine(state, failure == "blocked-native" ? "native" : "supervisors")) == "preserve this obstacle",
+                            "Real Windows file/directory collision lost actionable code or modified the obstacle");
+                    if (failure == "locked-payload")
+                        Check(error.Contains("0x80070020") && error.Contains("in use or locked"),
+                            "Real Windows sharing violation lost actionable code");
+                }
+                var saved = NativeFixSupervisor.Read<CopilotRunService.SavedRun>(Path.Combine(state, id + ".json"));
+                Check(saved.State.Error == error && !saved.LaunchIntent && saved.Native is null &&
+                    !Directory.Exists(Path.Combine(state, "native")) && launches == 0,
+                    "Failure was not persisted or created native ownership/worktree/task intent");
+                await using (var reopened = fixture.Service(state))
+                {
+                    reopened.NativeLauncherForTests = _ => launches++;
+                    await reopened.RecoverAsync();
+                    Check(reopened.Get(id) is { Status: "failed", MayBeRunning: false, ResumeAttempts: 0 } restored &&
+                        restored.Error == error && launches == 0,
+                        "Recovery lost diagnostics or replayed a failed deployment");
+                }
+                Check(await Command(fixture.Root, "worktree", "list", "--porcelain") == beforeWorktrees,
+                    "Failed deployment created a Git worktree");
+                await fixture.AssertPrimaryUnchanged();
+            }
+        });
+
         await test("Native Fix known failed NEW launcher remains terminal after recovery without a receipt or PR reservation", async () =>
         {
             await using var fixture = await LocalSource.Create();

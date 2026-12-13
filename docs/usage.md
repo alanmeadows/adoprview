@@ -1051,6 +1051,21 @@ launch identity; recovery never migrates or relaunches them through the broker.
 Direct-launch diagnostics distinguish output-file failures from supervisor
 `CreateProcess` failures and include queried innermost host-job limits.
 
+If supervisor deployment fails before worktree creation, the failed run's
+**Error** includes the deployment operation (for example `read-runtime-config`,
+`read-dependency-manifest`, `create-supervisors-directory` or `copy-payload`),
+exception type and hexadecimal HRESULT. Known Windows codes also include
+guidance: access denied (`0x80070005`), a locked file (`0x80070020`/`0x80070021`),
+an existing file/directory collision (`0x800700B7`) or a full disk (`0x80070070`).
+These failures create neither a worktree nor a Scheduler task. The error survives
+reopening the dashboard; unexpected native failures also identify their broad
+phase and safe type/code. Existing actionable prerequisite messages remain.
+The generated diagnostic text excludes raw exception messages, private paths,
+PR details, prompts and credentials. Share the error text, not the complete
+saved run, ownership files or CLI logs, which can contain private information.
+An error code describes the observed failure, not proof of its underlying cause;
+do not delete active supervisor versions or retained work to retry.
+
 Native worktrees are **always retained**, including successful or cancelled
 runs. There is no automatic clean-worktree removal or crash replay on this
 backend. A lost supervisor's stopped job does not imply successful completion;

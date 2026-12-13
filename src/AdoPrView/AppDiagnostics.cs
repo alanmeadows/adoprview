@@ -178,6 +178,25 @@ internal sealed class AppDiagnostics : IDisposable
         }
     }
 
+    internal static string SafeExceptionSummary(Exception exception)
+    {
+        var code = exception is System.ComponentModel.Win32Exception win32 ? win32.NativeErrorCode :
+            (exception.HResult & 0xffff0000) == 0x80070000 ? exception.HResult & 0xffff : 0;
+        var meaning = code switch
+        {
+            2 or 3 => "A required file or directory was not found; check the complete payload and configured directories.",
+            5 => "Access denied; check directory permissions and Windows security policy.",
+            32 or 33 => "A file is in use or locked; close the conflicting application before retrying.",
+            80 or 183 => "A file or directory already exists where this operation requires a new one; inspect the deployment location.",
+            112 => "The disk is full; free space before retrying.",
+            206 => "The path is too long; use a shorter configured location.",
+            _ => ""
+        };
+        return $"{exception.GetType().Name}, HRESULT 0x{exception.HResult:X8}" +
+            (exception is System.ComponentModel.Win32Exception ? $", Windows error {code}" : "") +
+            (meaning.Length == 0 ? "" : ". " + meaning);
+    }
+
     static object[] DescribeException(Exception? exception)
     {
         var result = new List<object>();
