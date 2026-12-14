@@ -483,17 +483,29 @@ public sealed class MainWindow : Window, IApprovalUi
         catch (OperationCanceledException) { }
     }
 
-    async Task PublishUpdateAsync(UpdateState state)
+    Task PublishUpdateAsync(UpdateState state)
     {
         if (state.Error is not null) _diagnostics.Record("update-check-failed", state.Error);
-        if (_bridge is not null) await _bridge.PushUpdateAsync(state);
-        if (!state.Available) return;
-        await Dispatcher.InvokeAsync(() =>
+        return DeliverUpdateAsync(state, () => _bridge?.PushUpdateAsync(state) ?? Task.CompletedTask, AnnounceAsync);
+
+        Task AnnounceAsync() => Dispatcher.InvokeAsync(() =>
         {
             if (_shutdownComplete) return;
             TryAnnounceUpdate(state, ref _announcedUpdate, _store.Current.Notifications, _tray.Visible, IsActive,
                 latest => _tray.ShowBalloonTip(6000, $"ADO PR View v{latest} is available", "Open ADO PR View to upgrade.", System.Windows.Forms.ToolTipIcon.Info));
-        });
+        }).Task;
+    }
+
+    internal static async Task DeliverUpdateAsync(UpdateState state, Func<Task> push, Func<Task> announce)
+    {
+        try { await push(); }
+        catch (Exception pushError) when (state.Available)
+        {
+            try { await announce(); }
+            catch (Exception trayError) { throw new AggregateException(pushError, trayError); }
+            throw;
+        }
+        if (state.Available) await announce();
     }
 
     // Like PR notices, the desktop notice is for when the window is not in use; a version is

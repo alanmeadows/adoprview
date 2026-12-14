@@ -206,6 +206,55 @@ static class UpdateTests
                 announced is null, "A failed notice was recorded as announced");
             return Task.CompletedTask;
         });
+        await test("failed WebView pushes still announce a release once on the first eligible background check", async () =>
+        {
+            var available = new UpdateState("0.1.3", "0.2.0", true, true, null, DateTimeOffset.UnixEpoch, null);
+            var pushError = new InvalidOperationException("WebView");
+            var failures = new List<Exception>();
+            var shown = new List<string>();
+            string? announced = null;
+            var checks = 0;
+            using var cts = new CancellationTokenSource();
+            await MainWindow.RunUpdateLoopAsync(
+                _ => { checks++; return Task.FromResult(available); },
+                state => MainWindow.DeliverUpdateAsync(state, () => Task.FromException(pushError), () =>
+                {
+                    MainWindow.TryAnnounceUpdate(state, ref announced, true, true, checks == 1, latest => shown.Add($"{checks}: {latest}"));
+                    return Task.CompletedTask;
+                }),
+                failures.Add,
+                (delay, ct) =>
+                {
+                    Check(delay == TimeSpan.FromHours(1), "Delivery failure changed the update check interval");
+                    if (checks == 3) cts.Cancel();
+                    ct.ThrowIfCancellationRequested();
+                    return Task.CompletedTask;
+                }, cts.Token);
+            Check(shown.SequenceEqual(["2: 0.2.0"]), "Unexpected desktop notices: " + string.Join(", ", shown));
+            Check(failures.Count == 3 && failures.All(ex => ex == pushError), "The loop lost the original WebView error");
+        });
+        await test("update delivery finishes the push first and preserves both channel failures", async () =>
+        {
+            var available = new UpdateState("0.1.3", "0.2.0", true, true, null, DateTimeOffset.UnixEpoch, null);
+            var push = new TaskCompletionSource();
+            var notices = 0;
+            var delivery = MainWindow.DeliverUpdateAsync(available, () => push.Task, () => { notices++; return Task.CompletedTask; });
+            Check(notices == 0 && !delivery.IsCompleted, "Desktop delivery did not wait for the push");
+            push.SetResult();
+            await delivery;
+            Check(notices == 1, "Desktop delivery did not follow the completed push");
+
+            var pushError = new InvalidOperationException("WebView");
+            var trayError = new InvalidOperationException("tray");
+            Task Deliver(UpdateState state) => MainWindow.DeliverUpdateAsync(state, () => throw pushError, () => throw trayError);
+            try { await Deliver(available with { Available = false }); throw new Exception("Missing push failure"); }
+            catch (InvalidOperationException ex) when (ex == pushError) { }
+            try { await Deliver(available); throw new Exception("Missing delivery failures"); }
+            catch (AggregateException ex)
+            {
+                Check(ex.InnerExceptions.SequenceEqual([pushError, trayError]), "A delivery error was lost");
+            }
+        });
     }
 
     static bool Throws(Action action)
