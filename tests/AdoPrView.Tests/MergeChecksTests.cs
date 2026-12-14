@@ -103,8 +103,68 @@ static class MergeChecksTests
                     throw new Exception("Ignored draft write accepted");
                 }
                 catch (InvalidOperationException ex) { Check(ex.Message.Contains("ignored"), "Unexpected action error"); }
-                Check(f.Patches.Count == 0, "Ignored draft write escaped");
+                Check(f.Patches.Count == 0 && f.Requeues == 0, "Ignored draft write escaped");
             });
+        foreach (var failure in new[] { "503", "transport", "timeout" })
+            await test($"build requeue {failure} is uncertain without replay", async () =>
+            {
+                using var f = new Fixture();
+                var p = f.Add();
+                await f.Service.RefreshAsync();
+                f.RequeueResponse = () => failure switch
+                {
+                    "transport" => throw new HttpRequestException("connection lost"),
+                    "timeout" => throw new TaskCanceledException("request timed out"),
+                    _ => HttpStatusCode.ServiceUnavailable,
+                };
+                try { await f.Service.RequeueAsync(p.Key, "ci"); throw new Exception("Uncertain request reported success"); }
+                catch (InvalidOperationException ex)
+                {
+                    Check(ex.Message.Contains("may have accepted") && ex.Message.Contains("Refresh and check the build") &&
+                        ex.InnerException is not null && ex.Message.Contains(ex.InnerException.Message), "Missing uncertainty, guidance or failure detail");
+                }
+                Check(f.Requeues == 1, "Ambiguous re-queue was not sent exactly once");
+            });
+        foreach (var status in new[] { HttpStatusCode.Forbidden, HttpStatusCode.TooManyRequests })
+            await test($"build requeue {status} preserves rejection without replay", async () =>
+            {
+                using var f = new Fixture { RequeueResponse = () => status };
+                var p = f.Add();
+                await f.Service.RefreshAsync();
+                try { await f.Service.RequeueAsync(p.Key, "ci"); throw new Exception("Rejected request reported success"); }
+                catch (AdoException ex)
+                {
+                    Check(ex.Status == status && ex.Message == $"{(int)status} {status}: policy unavailable", "Rejection changed");
+                }
+                Check(f.Requeues == 1, "Rejected re-queue was retried");
+            });
+        await test("build requeue refreshes the row after acceptance", async () =>
+        {
+            using var f = new Fixture();
+            var p = f.Add();
+            await f.Service.RefreshAsync();
+            f.RequeueResponse = () =>
+            {
+                f.Policies.Add(JsonNode.Parse("""{"evaluationId":"ci","status":"queued","configuration":{"isBlocking":true,"type":{"id":"0609b952-1397-4640-95ec-e00a01b2c241","displayName":"Build"}}}"""));
+                return HttpStatusCode.Accepted;
+            };
+            await f.Service.RequeueAsync(p.Key, "ci");
+            Check(f.Requeues == 1 && f.View(p).Policies.Single() is { EvaluationId: "ci", Status: "queued" }, "Missing refreshed build policy");
+        });
+        await test("build requeue distinguishes accepted request from failed refresh without replay", async () =>
+        {
+            using var f = new Fixture();
+            var p = f.Add();
+            await f.Service.RefreshAsync();
+            f.FailPrs.Add(p.Key);
+            try { await f.Service.RequeueAsync(p.Key, "ci"); throw new Exception("Failed refresh reported success"); }
+            catch (InvalidOperationException ex)
+            {
+                Check(ex.Message.Contains("ADO accepted") && ex.Message.Contains("refresh failed") &&
+                    ex.Message.Contains("Refresh and check the build") && ex.Message.Contains("PR read denied"), "Wrong read-back failure");
+            }
+            Check(f.Requeues == 1, "Refresh failure replayed the request");
+        });
         await test("merge re-check sends exact restart PATCH and follows authoritative fresh results", async () =>
         {
             using var f = new Fixture();
@@ -1221,6 +1281,8 @@ static class MergeChecksTests
         public readonly List<string> Patches = [];
         public readonly List<JsonNode> PatchBodies = [];
         public readonly JsonArray Policies = [];
+        public int Requeues;
+        public Func<HttpStatusCode> RequeueResponse = () => HttpStatusCode.Accepted;
         public HttpStatusCode? HeadFailure;
         public bool DenyFork;
         public HttpStatusCode? PatchFailure;
@@ -1277,6 +1339,16 @@ static class MergeChecksTests
             JsonNode result;
             if (path.EndsWith("/connectionData"))
                 result = JsonNode.Parse("""{"authenticatedUser":{"id":"me","providerDisplayName":"Offline"}}""")!;
+            else if (path.Contains("/policy/evaluations") && request.Method == HttpMethod.Patch)
+            {
+                Requeues++;
+                Check(uri.PathAndQuery == "/offline/project/_apis/policy/evaluations/ci?api-version=7.1-preview" &&
+                    await request.Content!.ReadAsStringAsync(ct) == "{}", "Unexpected re-queue route or body");
+                var status = RequeueResponse();
+                var response = Response("""{"message":"policy unavailable"}""", status);
+                response.Headers.RetryAfter = new(TimeSpan.Zero);
+                return response;
+            }
             else if (path.Contains("/policy/evaluations") && FailEnrichment)
                 return Response("""{"message":"policy read denied"}""", HttpStatusCode.Forbidden);
             else if (path.Contains("/policy/evaluations"))

@@ -345,8 +345,10 @@ A failed log read stays visible with **Retry log tail** for that exact task.
 During retry, its previous error remains visible and duplicate requests are
 blocked; another failure stays retryable. Refreshing or reopening does not
 start an automatic retry loop.
-**Re-queue** asks ADO to re-run that build policy evaluation, and **Open logs**
-opens the build in your browser.
+**Re-queue** asks ADO to re-run that build policy evaluation once per click,
+without automatic retries. If the outcome is uncertain or the PR refresh fails,
+refresh and check the build before re-queueing. **Open logs** opens the build in
+your browser.
 
 ## Automatic merge re-checks
 
