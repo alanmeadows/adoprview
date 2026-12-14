@@ -2011,6 +2011,11 @@ async function onSpeechAction(action) {
   const epoch = S.speechEpoch;
   const exactId = action === 'exact' ? $('#speechExactId').value.trim() : null;
   const exactVoice = action === 'exact' ? $('#speechExactVoice').value.trim() : null;
+  if (action === 'exact' && (!exactId || !exactVoice)) {
+    s.error = 'Enter both an exact resource ID and a voice name to verify this resource.';
+    renderSpeechSetup();
+    return;
+  }
   s.busy = true; s.error = ''; s.progress = action === 'find'
     ? 'Checking compatible Azure Speech resources...' : 'Verifying Azure Speech synthesis permissions...'; renderSpeechSetup();
   try {
@@ -2019,7 +2024,10 @@ async function onSpeechAction(action) {
       if (!Array.isArray(s.resources)) throw new Error('Azure returned no resource list.');
       s.resource = ''; s.voice = '';
     } else {
-      const settings = await rpc('selectSpeechResource', { resourceId: exactId || s.resource, voice: exactVoice || s.voice, epoch });
+      const settings = await rpc('selectSpeechResource', {
+        resourceId: action === 'exact' ? exactId : s.resource,
+        voice: action === 'exact' ? exactVoice : s.voice, epoch,
+      });
       if (epoch !== S.speechEpoch) return;
       if (!settings?.videoSpeech) throw new Error('Azure Speech setup was not confirmed.');
       S.settings = settings;

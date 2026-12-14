@@ -299,6 +299,63 @@ test('Speech setup saves its verified connection but explains why an ineligible 
   assert.match(elements.get('#toasts').children.at(-1).innerHTML,/No video was started/);
 });
 
+test('exact Speech selection rejects incomplete fields without falling back to discovery or starting a video', async () => {
+  for (const [exactId, exactVoice] of [
+    ['', 'exact-voice'], [' \t ', 'exact-voice'], ['exact-resource', ''], ['exact-resource', ' \t '], ['', ''],
+  ]) {
+    const { hooks, pr, window, elements } = setup();
+    const calls = [];
+    window.MockHost.rpc = async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'listSpeechSubscriptions') return [];
+      if (method === 'selectSpeechResource') return { ...hooks.S.settings, videoSpeech: { voice: 'discovered-voice' } };
+      return {};
+    };
+    await hooks.openSpeechSetup(pr.key);
+    const settings = hooks.S.settings;
+    const state = hooks.S.speechSetup;
+    Object.assign(state, {
+      resource: 'discovered-resource', voice: 'discovered-voice',
+      resources: [{ resourceId: 'discovered-resource', voices: ['discovered-voice'], compatible: true }],
+      exactId, exactVoice, exactOpen: true,
+    });
+    elements.set('#speechExactId', { value: exactId });
+    elements.set('#speechExactVoice', { value: exactVoice });
+    await hooks.onSpeechAction('exact');
+    assert.deepEqual(calls.map(c => c.method), ['listSpeechSubscriptions']);
+    assert.equal(hooks.S.settings, settings);
+    assert.equal(hooks.S.speechSetup, state);
+    assert.equal(state.busy, false);
+    assert.equal(state.resource, 'discovered-resource');
+    assert.equal(state.voice, 'discovered-voice');
+    assert.equal(elements.get('#speechDialog').open, true);
+    assert.match(elements.get('#speechBody').innerHTML, /Enter both an exact resource ID and a voice name/);
+  }
+});
+
+test('exact Speech selection verifies the trimmed exact pair instead of the discovery selection', async () => {
+  const { hooks, window, elements } = setup();
+  const calls = [];
+  const settings = { ...hooks.S.settings, videoSpeech: { voice: 'exact-voice' } };
+  window.MockHost.rpc = async (method, params) => {
+    calls.push({ method, params });
+    if (method === 'listSpeechSubscriptions') return [];
+    if (method === 'selectSpeechResource') return settings;
+    throw Error('Unexpected generation');
+  };
+  await hooks.openSpeechSetup();
+  Object.assign(hooks.S.speechSetup, { resource: 'discovered-resource', voice: 'discovered-voice' });
+  elements.set('#speechExactId', { value: '  exact-resource \t' });
+  elements.set('#speechExactVoice', { value: ' \t exact-voice  ' });
+  await hooks.onSpeechAction('exact');
+  assert.deepEqual(calls.map(c => c.method), ['listSpeechSubscriptions', 'selectSpeechResource']);
+  assert.equal(calls[1].params.resourceId, 'exact-resource');
+  assert.equal(calls[1].params.voice, 'exact-voice');
+  assert.equal(hooks.S.settings, settings);
+  assert.equal(hooks.S.speechSetup, null);
+  assert.equal(elements.get('#speechDialog').open, false);
+});
+
 test('video setup surfaces dependency failure allows retry and fences cancelled setup progress/results', async () => {
   const { hooks, pr, window, elements } = setup();
   hooks.S.settings.videoSpeech = null;
