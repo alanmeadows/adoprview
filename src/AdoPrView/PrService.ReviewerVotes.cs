@@ -32,6 +32,7 @@ public sealed partial class PrService
                 !Regex.IsMatch(view.CurrentTargetCommit ?? "", @"\A(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\z") ||
                 I(iteration?["id"]) is not > 0 || !source.StartsWith("refs/heads/", StringComparison.Ordinal) ||
                 !target.StartsWith("refs/heads/", StringComparison.Ordinal) ||
+                !commit.Equals(view.CurrentSourceCommit, StringComparison.OrdinalIgnoreCase) ||
                 !commit.Equals(S(pr["lastMergeSourceCommit"]?["commitId"]), StringComparison.OrdinalIgnoreCase)
                 ? "ADO has not confirmed the current PR revision. Refresh before approving." : null;
         var notes = new List<string>();
@@ -77,17 +78,18 @@ public sealed partial class PrService
 
     async Task VerifyReviewRevisionAsync(PrView scope, ReviewVoteTarget expected)
     {
-        var prTask = _ado.GetAsync(PrApi(scope));
-        var iterationsTask = _ado.GetAsync($"{Api(scope.Org, scope.Project)}git/repositories/{Esc(scope.RepoId)}/pullrequests/{scope.Id}/iterations?api-version=7.1");
-        var refsTask = _ado.GetAsync($"{Api(scope.Org, scope.Project)}git/repositories/{Esc(scope.RepoId)}/refs?filter={Esc(expected.SourceRef["refs/".Length..])}&api-version=7.1");
-        var targetTask = _ado.GetAsync($"{Api(scope.Org, scope.Project)}git/repositories/{Esc(scope.RepoId)}/refs?filter={Esc(expected.TargetRef["refs/".Length..])}&api-version=7.1");
-        await Task.WhenAll(prTask, iterationsTask, refsTask, targetTask);
-        var pr = await prTask;
+        var pr = await _ado.GetAsync(PrApi(scope));
         CheckReviewIdentity(scope, pr);
         if (S(pr["status"]) != "active")
             throw new InvalidOperationException("This PR is inactive. Refresh before approving.");
         if (_store.Current.IgnoreDrafts && (pr["isDraft"] is null || B(pr["isDraft"])))
             throw new InvalidOperationException("This PR is an ignored draft or ADO did not confirm its draft state. Refresh before approving.");
+        var source = SourceRepository(scope, pr)
+            ?? throw new InvalidOperationException("ADO did not identify the fork repository and project. Refresh before approving.");
+        var iterationsTask = _ado.GetAsync($"{Api(scope.Org, scope.Project)}git/repositories/{Esc(scope.RepoId)}/pullrequests/{scope.Id}/iterations?api-version=7.1");
+        var refsTask = _ado.GetAsync($"{source.Api}git/repositories/{Esc(source.RepoId)}/refs?filter={Esc(expected.SourceRef["refs/".Length..])}&api-version=7.1");
+        var targetTask = _ado.GetAsync($"{Api(scope.Org, scope.Project)}git/repositories/{Esc(scope.RepoId)}/refs?filter={Esc(expected.TargetRef["refs/".Length..])}&api-version=7.1");
+        await Task.WhenAll(iterationsTask, refsTask, targetTask);
         var latest = LatestReviewIteration(await iterationsTask);
         var reviewer = Arr(pr["reviewers"]).FirstOrDefault(r => S(r["id"]).Equals(expected.ReviewerId, StringComparison.OrdinalIgnoreCase));
         if (pr["reviewers"] is not JsonArray || reviewer is not null && (B(reviewer["isContainer"]) || I(reviewer["vote"]) is null) ||

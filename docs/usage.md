@@ -275,7 +275,9 @@ Clicking it keeps the row collapsed or expanded as it was.
 One click submits the vote without a confirmation dialog or account selection.
 The app checks the captured PR, signed-in identity, latest iteration and
 source/target revisions before submitting once, then reads back the vote and
-PR state. **Your ADO review** in expanded details shows your recorded vote and
+PR state. For fork PRs, the app verifies the source branch in the fork itself
+before and after submitting the vote.
+**Your ADO review** in expanded details shows your recorded vote and
 keeps **Open in ADO** available. ADO checks permissions; an author's vote may not
 count toward required reviewers. Your approval does not imply other required or
 latest-iteration reviews, policies, merge permission or PoP are satisfied.
