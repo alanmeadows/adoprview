@@ -175,6 +175,20 @@ sweeps, retries, in-flight deduplication and fresh result handling. The install
 guide check parses every PowerShell block in INSTALL.md and runs its settings
 merge against a disposable folder.
 
+The native and Edge merge-order tests share `tests\AdoPrView.Tests\Fixtures\merge-order-snapshot.json`.
+For an intentional wire change, review the actual `Bridge.PushSnapshotAsync` envelope
+printed by the failing native test before replacing the fixture. Keep it synthetic;
+Edge reads it directly without building .NET.
+
+```powershell
+$env:ADOPRVIEW_TEST_FILTER = 'merge order bridge snapshot'
+dotnet run --project tests\AdoPrView.Tests -c Release
+Remove-Item Env:\ADOPRVIEW_TEST_FILTER
+$env:ROW_TEST_FILTER = 'Needs Human merge order'
+node --test --test-name-pattern='real row hit testing' tests\row-actions.browser.test.cjs
+Remove-Item Env:\ROW_TEST_FILTER
+```
+
 Draft-monitoring regressions use fake HTTP responses to cover opt-in persistence,
 skipped detail reads and writes, publication/back-to-draft transitions, and stale
 notification delivery. Frontend checks cover the Ignored drafts filter, deferred

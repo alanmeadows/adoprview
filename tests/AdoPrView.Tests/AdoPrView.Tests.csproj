@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\AdoPrView\AdoPrView.csproj" />
+    <None Update="Fixtures\merge-order-snapshot.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <Target Name="CopyFixSupervisorFixture" AfterTargets="Build">
     <ItemGroup>
