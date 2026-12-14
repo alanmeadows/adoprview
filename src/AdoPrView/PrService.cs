@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Net.Http;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -939,8 +940,20 @@ public sealed partial class PrService
     {
         var pr = Find(key);
         await EnsureNotIgnoredDraftAsync(pr);
-        await _ado.PatchAsync($"{Api(pr.Org, pr.Project)}policy/evaluations/{evaluationId}?api-version=7.1-preview", new JsonObject());
-        await RefreshOneAsync(key);
+        try
+        {
+            await _ado.PatchOnceAsync($"{Api(pr.Org, pr.Project)}policy/evaluations/{evaluationId}?api-version=7.1-preview", new JsonObject());
+        }
+        catch (Exception ex) when (ex is HttpRequestException or System.IO.IOException or OperationCanceledException or TimeoutException ||
+            ex is AdoException { Status: { } status } && (int)status is >= 500 and < 600)
+        {
+            throw new InvalidOperationException("ADO may have accepted the re-queue request. Refresh and check the build before re-queueing. " + ex.Message, ex);
+        }
+        try { await RefreshOneAsync(key); }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException("ADO accepted the re-queue request, but the PR refresh failed. Refresh and check the build before re-queueing. " + ex.Message, ex);
+        }
     }
 
     public async Task<string> GetLogTailAsync(string key, int buildId, int logId, int lines = 200)
