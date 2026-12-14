@@ -1590,6 +1590,36 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       assert.equal((await calls()).filter(c=>c.method==='tiktokPr').length,1);
       assert.equal(await evaluate('S.settings.videoSpeech.voice'),'en-US-Ava:DragonHDLatestNeural');
       assert.equal((await calls()).find(c=>c.method==='tiktokPr').key,key);
+      assert.equal(await evaluate(`document.querySelector('[data-key="${key}"] .video-loading').checkVisibility()`),true);
+      assert.equal(await evaluate(`document.querySelector('[data-key="${key}"] [data-act="cancelVideo"]').checkVisibility()`),true);
+      assert.match(await evaluate(`document.querySelector('[data-key="${key}"] .assistance-video > summary').textContent`),/ · generating$/);
+      await evaluate(`window.firstVideoCard=document.querySelector('[data-key="${key}"] .pr-video');`);
+      await click(await point(key,'.detail [data-act="cancelVideo"]')); await frame();
+      const cancelled=(await calls()).find(c=>c.method==='cancelVideo');
+      assert.equal(cancelled.key,key);
+      assert.equal(cancelled.requestId,'1'.padStart(32,'0'));
+      assert.doesNotMatch(await evaluate(`document.querySelector('[data-key="${key}"] .assistance-video > summary').textContent`),/ · generating$/);
+      await click(await point(key,'.detail [data-act="tiktokPr"]')); await frame();
+      await click(await point(key,'.detail .assistance-video > summary')); await frame();
+      await evaluate(`updateVideo({...S.videos.get('${key}'),sequence:++window.videoSequence,
+        status:'rendering',message:'Synthetic narration progress'});`);
+      assert.equal(await evaluate(`document.querySelector('[data-key="${key}"] .assistance-video').open`),false,
+        'Same-request progress respects a manually closed disclosure');
+      await click(await point(key,'.detail .assistance-video > summary')); await frame();
+      await evaluate(`updateVideo({...S.videos.get('${key}'),sequence:++window.videoSequence,
+        status:'failed',message:'Synthetic synthesis failure. No media published.'});`);
+      assert.equal(await evaluate(`document.querySelector('[data-key="${key}"] .video-status').checkVisibility()`),true);
+      assert.match(await evaluate(`document.querySelector('[data-key="${key}"] .video-status').textContent`),/Synthetic synthesis failure/);
+      assert.equal(await evaluate(`document.querySelector('[data-key="${key}"] [data-act="tiktokPr"]').checkVisibility()`),true);
+      assert.match(await evaluate(`document.querySelector('[data-key="${key}"] [data-act="tiktokPr"]').textContent`),/Retry video/);
+      assert.doesNotMatch(await evaluate(`document.querySelector('[data-key="${key}"] .assistance-video > summary').textContent`),/ · generating$/);
+      await click(await point(key,'.detail .assistance-video > summary')); await frame();
+      await evaluate(`onAction('tiktokPr',{},'${key}');`); await frame();
+      assert.equal(await evaluate(`document.querySelector('[data-key="${key}"] .assistance-video').open`),true,
+        'A new request reopens a previously closed disclosure');
+      assert.equal(await evaluate(`document.querySelector('[data-key="${key}"] .video-loading').checkVisibility()`),true);
+      assert.equal(await evaluate(`window.firstVideoCard===document.querySelector('[data-key="${key}"] .pr-video')`),true,
+        'Progress, cancellation, failure and retry do not rebuild the video card');
     });
 
     await t.test('exact-resource setup retains typed values and open state through progress, denied verification and retry', async () => {
