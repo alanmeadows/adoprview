@@ -399,6 +399,11 @@ static class MergeChecksTests
             var p = f.Add(); p.Fork = "offline-fork"; p.Source = Fixture.New; p.MergeStatus = "conflicts";
             f.ReturnQueued = false;
             await f.Service.RefreshAsync();
+            string? message = null;
+            var bridge = new Bridge(f.Service, f.Store, json => { message = json; return Task.CompletedTask; }, _ => { });
+            await bridge.PushSnapshotAsync(f.Service.Current);
+            Check(JsonNode.Parse(message!)?["data"]?["prs"]?[0]?["isFork"]?.GetValue<bool>() == true,
+                "The dashboard did not identify a fork source");
             Check(f.Patches.SequenceEqual([p.Key]) && f.View(p).Gates["merge"].Label == "Earlier conflict",
                 "The fork source commit was ignored or read from the target repo");
             f.DenyFork = true;
@@ -933,7 +938,9 @@ static class MergeChecksTests
             var bridge = new Bridge(f.Service, f.Store, json => { message = json; return Task.CompletedTask; }, _ => { });
             await f.Service.RefreshAsync();
             await bridge.PushSnapshotAsync(f.Service.Current);
-            Check(JsonNode.Parse(message!)?["data"]?["prs"]?[0]?["currentSourceCommit"]?.GetValue<string>() == Fixture.Old,
+            var initial = JsonNode.Parse(message!)?["data"]?["prs"]?[0];
+            Check(initial?["isFork"]?.GetValue<bool>() == false, "A same-repository source was identified as a fork");
+            Check(initial?["currentSourceCommit"]?.GetValue<string>() == Fixture.Old,
                 "The dashboard did not receive the initial live head");
             pr.Source = Fixture.New;
             await f.Service.RestartMergeAsync(pr.Key);

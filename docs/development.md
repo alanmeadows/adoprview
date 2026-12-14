@@ -184,6 +184,9 @@ The native and Edge merge-order tests share `tests\AdoPrView.Tests\Fixtures\merg
 For an intentional wire change, review the actual `Bridge.PushSnapshotAsync` envelope
 printed by the failing native test before replacing the fixture. Keep it synthetic;
 Edge reads it directly without building .NET.
+Stacked-source browser regressions also refresh a non-default-target PR to observe
+a ranked PR's source branch. They cover completed and in-flight analysis, cached
+and older reads, matching heads, unrelated identities, and fork-name collisions.
 
 ```powershell
 $env:ADOPRVIEW_TEST_FILTER = 'merge order bridge snapshot'

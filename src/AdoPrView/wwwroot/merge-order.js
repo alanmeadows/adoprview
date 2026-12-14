@@ -38,16 +38,16 @@ function mergeOrderFilter() {
 }
 function mergeOrderMember(p) {
   return {
-    project: p.projectId.toLowerCase(), repo: p.repoId.toLowerCase(), source: p.sourceBranch,
+    project: p.projectId.toLowerCase(), repo: p.repoId.toLowerCase(), source: p.sourceBranch, fork: !!p.isFork,
     head: p.mergeOrderSourceCommit?.toLowerCase(), liveHead: p.currentSourceCommit?.toLowerCase(),
     base: p.currentTargetCommit?.toLowerCase(), iteration: p.mergeOrderIteration, strategy: p.mergeStrategy || '',
   };
 }
 
-function mergeOrderTargetRead(snapshot, run, latest = { sequence: 0, head: null }) {
+function mergeOrderRefRead(snapshot, run, ref, latest = { sequence: 0, head: null }) {
   for (const p of snapshot.prs) {
     if (!p.error && p.currentTargetCommit && Number.isSafeInteger(p.currentTargetRead) &&
-        p.currentTargetRead > latest.sequence && p.targetRef === run.target && repoKey(p) === run.repo &&
+        p.currentTargetRead > latest.sequence && p.targetRef === ref && repoKey(p) === run.repo &&
         p.repoId?.toLowerCase() === run.identity.repo && p.projectId?.toLowerCase() === run.identity.project)
       latest = { sequence: p.currentTargetRead, head: p.currentTargetCommit.toLowerCase() };
   }
@@ -58,7 +58,11 @@ function mergeOrderFreshness(snapshot, run) {
   const unavailable = reason => ({ reason, unavailable: true });
   if (mergeOrderFilter() !== run.filter) return { reason: 'The view filters or analysis settings changed.' };
   // Keep the newest successful shared-branch read, even if a later dashboard snapshot loses it.
-  run.targetRead = mergeOrderTargetRead(snapshot, run, run.targetRead);
+  run.targetRead = mergeOrderRefRead(snapshot, run, run.target, run.targetRead);
+  for (const before of run.members.values()) {
+    if (!before.fork && before.source)
+      before.sourceRead = mergeOrderRefRead(snapshot, run, `refs/heads/${before.source}`, before.sourceRead);
+  }
   if (snapshot.error) return unavailable('Dashboard refresh failed.');
   const { groups, eligible } = mergeOrderScope(snapshot);
   // A ref read failure can move a conflicted PR into Needs Human without confirming new eligibility.
@@ -75,6 +79,9 @@ function mergeOrderFreshness(snapshot, run) {
   const targetMoved = { reason: 'The target branch moved to a different commit.' };
   let missing = multipleRepos;
   for (const [key, before] of run.members) {
+    const previousHead = before.liveHead || before.head;
+    if (previousHead && before.sourceRead?.head && before.sourceRead.head !== previousHead)
+      return { reason: 'A source branch moved to a different commit.' };
     const pr = rows.get(key);
     if (!pr) { missing = true; continue; }
     if (!pr.targetRef || !pr.projectId || !pr.repoId || pr.error) {
@@ -83,11 +90,10 @@ function mergeOrderFreshness(snapshot, run) {
       continue;
     }
     const now = mergeOrderMember(pr);
-    if (repoKey(pr) !== run.repo || now.project !== before.project || now.repo !== before.repo)
+    if (repoKey(pr) !== run.repo || now.project !== before.project || now.repo !== before.repo || now.fork !== before.fork)
       return { reason: 'The selected repository identity changed.' };
     if (pr.targetRef !== run.target) return { reason: `The target branch for !${pr.id} changed.` };
     if (now.strategy !== before.strategy) return { reason: `The merge strategy for !${pr.id} changed.` };
-    const previousHead = before.liveHead || before.head;
     if (now.liveHead && previousHead && now.liveHead !== previousHead)
       return { reason: `The source commit for !${pr.id} changed.` };
     const expectedBase = run.verifiedBase || before.base;
@@ -245,7 +251,11 @@ async function startMergeOrder() {
   const run = { id: crypto.randomUUID(), filter: mergeOrderFilter(), repo: group.repo, target: group.target,
     identity: members.values().next().value, base: [...members.values()].find(member => member.base)?.base,
     members, running: true };
-  run.targetRead = { sequence: mergeOrderTargetRead(snapshot, run).sequence, head: null };
+  run.targetRead = { sequence: mergeOrderRefRead(snapshot, run, run.target).sequence, head: null };
+  for (const member of members.values()) {
+    if (!member.fork && member.source)
+      member.sourceRead = { sequence: mergeOrderRefRead(snapshot, run, `refs/heads/${member.source}`).sequence, head: null };
+  }
   MO.run = run;
   MO.message = 'Starting merge-order analysis…';
   renderMergeOrder();

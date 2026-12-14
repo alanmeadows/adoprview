@@ -14,6 +14,7 @@
         "repo": "Shared Name",
         "repoId": "00000000-0000-0000-0000-000000000002",
         "sourceBranch": "change-1",
+        "isFork": false,
         "targetBranch": "trunk",
         "author": {
           "name": "Fixture",
@@ -71,6 +72,7 @@
         "repo": "Shared Name",
         "repoId": "00000000-0000-0000-0000-000000000002",
         "sourceBranch": "change-2",
+        "isFork": false,
         "targetBranch": "trunk",
         "author": {
           "name": "Fixture",

@@ -41,6 +41,7 @@ public sealed class PrView
     public required string Repo { get; init; }
     public required string RepoId { get; init; }
     public string SourceBranch { get; init; } = "";
+    public bool IsFork { get; init; }
     public string TargetBranch { get; init; } = "";
     public required Person Author { get; init; }
     public bool IsMine { get; init; }
