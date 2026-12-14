@@ -250,6 +250,49 @@ static class CopilotSourceTests
             Check(f.Reads == 2 && source.Prompt.Contains("Execution boundaries") && source.Prompt.Contains("Do not resolve human-authored"), "Prompt constraints or exact read-only preflight missing");
             Check(!source.Prompt.Contains("Start a coding session"), "Inline run still asks to start another session");
         });
+        foreach (var state in new[] { "completed", "inactive", "ignored draft", "PR ID", "repository ID", "project ID", "active" })
+            await test("Copilot launch rechecks the published row after reading logs: " + state, async () =>
+            {
+                using var f = new Fixture();
+                f.Store.Current.IgnoreDrafts = true;
+                f.Store.Current.AdditionalTriageInstructions = "ORIGINAL SUFFIX";
+                f.Fresh["isDraft"] = false;
+                f.Pr.FailedBuilds.Add(new(7, "Offline failure", "https://example.invalid/build/7", null,
+                    [new("Compile", "Offline task", "failed", 9, ["Offline issue"])]));
+                var replacement = new PrView
+                {
+                    Key = f.Pr.Key, Id = state == "PR ID" ? 999 : f.Pr.Id, Title = "Replacement title",
+                    Repo = f.Pr.Repo, RepoId = state == "repository ID" ? "other-repo" : f.Pr.RepoId,
+                    ProjectId = state == "project ID" ? "other-project" : f.Pr.ProjectId,
+                    Org = f.Pr.Org, Project = f.Pr.Project, Author = f.Pr.Author, Url = f.Pr.Url,
+                    IsActive = state is not ("completed" or "inactive"), IsDraft = state == "ignored draft",
+                    SourceBranch = "replacement-branch",
+                };
+                f.DuringLog = () =>
+                {
+                    f.Store.Current.AdditionalTriageInstructions = "REPLACEMENT SUFFIX";
+                    typeof(PrService).GetMethod("Publish", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .Invoke(f.Service, [new Snapshot
+                        {
+                            Prs = state == "completed" ? [] : [replacement],
+                            Completed = state == "completed" ? [new(replacement.Key, replacement.Id, replacement.Title,
+                                replacement.Url, replacement.Org, replacement.Project, replacement.Repo, replacement.RepoId,
+                                replacement.Author, false, false, DateTimeOffset.UtcNow, null)] : [],
+                        }]);
+                    return Task.CompletedTask;
+                };
+                if (state == "active")
+                {
+                    var source = await f.Service.GetCopilotSourceAsync(f.Pr.Key);
+                    Check(ReferenceEquals(source.Pr, f.Pr) && source.SourceRef == "refs/heads/fix/captured" &&
+                        source.SourceCommit == Sha && source.AdditionalInstructions == "ORIGINAL SUFFIX" &&
+                        source.Prompt.Contains("Captured !123") && !source.Prompt.Contains("Replacement title"),
+                        "Equivalent replacement changed the captured PR, source, prompt or settings");
+                }
+                else await Reject(() => f.Service.GetCopilotSourceAsync(f.Pr.Key));
+                Check(f.Reads == 4 && !ReferenceEquals(f.Service.Current.Prs.FirstOrDefault(), f.Pr),
+                    "Test did not replace the snapshot during log retrieval");
+            });
         foreach (var custom in new[] { false, true })
             await test($"Copilot effective and copied prompts require independent exact-model reviews before publishing (custom={custom})", async () =>
             {

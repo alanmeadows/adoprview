@@ -1086,8 +1086,10 @@ public sealed partial class PrService
         var settings = CaptureFixPromptSettings();
         void CheckAvailable()
         {
-            if (!Monitored(pr) ||
-                !_store.Current.Repos.Any(r => r.Key == $"{pr.Org}/{pr.Project}/{pr.Repo}".ToLowerInvariant()))
+            var current = Find(key);
+            if (!Monitored(current) || current.Id != pr.Id ||
+                !current.RepoId.Equals(pr.RepoId, StringComparison.OrdinalIgnoreCase) ||
+                !current.ProjectId.Equals(pr.ProjectId, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("This PR is no longer active and monitored. Refresh before starting a fix.");
         }
         CheckAvailable();
