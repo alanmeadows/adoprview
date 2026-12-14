@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
@@ -61,7 +62,7 @@ public sealed partial class UpdateService
             request.Headers.Accept.ParseAdd("application/vnd.github+json");
             using var response = await _http.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"GitHub returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).");
+                throw new HttpRequestException($"GitHub returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).", null, response.StatusCode);
             var release = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token))!;
             var tag = (string?)release["tag_name"] ?? "";
             var match = TagPattern().Match(tag);
@@ -76,8 +77,15 @@ public sealed partial class UpdateService
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            _installer = null;
             var error = ex is OperationCanceledException ? "Timed out checking for updates." : "Update check failed: " + ex.Message;
+            // An outage isn't new release metadata. A missing release or invalid payload must still revoke the offer.
+            if (Current.Available && ex is OperationCanceledException or HttpRequestException
+                {
+                    StatusCode: null or HttpStatusCode.RequestTimeout or HttpStatusCode.Forbidden
+                        or HttpStatusCode.TooManyRequests or >= HttpStatusCode.InternalServerError
+                })
+                return Current = Current with { CheckedAt = now, Error = error };
+            _installer = null;
             return Current = new(_current.ToString(3), latest, false, false, releaseUrl, now, error);
         }
     }
