@@ -74,6 +74,16 @@ public sealed partial class PrService
         heads.GetOrAdd($"{api}{repoId}/{branchRef}", _ => new(async () =>
             new(await GetHeadAsync(api, repoId, branchRef), Interlocked.Increment(ref _mergeHeadRead)))).Value;
 
+    static (string Api, string RepoId)? SourceRepository(PrView pr, JsonNode json)
+    {
+        if (json["forkSource"] is null) return (Api(pr.Org, pr.Project), pr.RepoId);
+        var fork = json["forkSource"]?["repository"];
+        var forkId = S(fork?["id"]);
+        var forkProject = S(fork?["project"]?["id"]);
+        if (string.IsNullOrWhiteSpace(forkId) || string.IsNullOrWhiteSpace(forkProject)) return null;
+        return (Api(pr.Org, forkProject), forkId);
+    }
+
     async Task ReadMergeHeadsAsync(PrView pr, JsonNode json, ConcurrentDictionary<string, Lazy<Task<MergeHeadRead>>> heads)
     {
         var targetRef = S(json["targetRefName"]);
@@ -88,14 +98,9 @@ public sealed partial class PrService
 
         var api = Api(pr.Org, pr.Project);
         var target = ReadHead("target", api, pr.RepoId, targetRef);
-        var fork = json["forkSource"]?["repository"];
-        var forkId = S(fork?["id"]);
-        var forkProject = S(fork?["project"]?["id"]);
-        var source = json["forkSource"] is null || forkId.Equals(pr.RepoId, StringComparison.OrdinalIgnoreCase)
-            ? ReadHead("source", api, pr.RepoId, sourceRef)
-            : !string.IsNullOrEmpty(forkProject) && !string.IsNullOrEmpty(forkId)
-                ? ReadHead("source", Api(pr.Org, forkProject), forkId, sourceRef)
-                : Task.FromResult<(MergeHeadRead? Head, string? Error)>((null, "Cannot verify merge source: ADO did not identify the fork repository and project."));
+        var source = SourceRepository(pr, json) is { } repo
+            ? ReadHead("source", repo.Api, repo.RepoId, sourceRef)
+            : Task.FromResult<(MergeHeadRead? Head, string? Error)>((null, "Cannot verify merge source: ADO did not identify the fork repository and project."));
         var (targetHead, targetError) = await target;
         var (sourceHead, sourceError) = await source;
         pr.CurrentTargetCommit = targetHead?.Commit;

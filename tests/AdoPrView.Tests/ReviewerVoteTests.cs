@@ -75,6 +75,32 @@ static class ReviewerVoteTests
                 await Rejected(f);
                 Check(f.Puts == 0, "Unsafe preflight reached vote API");
             });
+        await test("Reviewer vote approves a fork without a matching source branch in the target repository", async () =>
+        {
+            using var f = new Fixture { Fork = true, MissingTargetSideSource = true };
+            await f.Init();
+            var result = await f.Service.ApproveAsync("repo-id:123", f.Expected);
+            Check(result.Confirmed && f.Puts == 1, "Valid fork approval was not confirmed exactly once");
+        });
+        foreach (var fromRead in new[] { 1, 2, 4 })
+            await test($"Reviewer vote detects a moved fork despite stale iteration, preview and target-side branch (ADO read {fromRead})", async () =>
+            {
+                using var f = new Fixture { Fork = true };
+                await f.Init();
+                f.ForkMovedFromRead = fromRead;
+                await Rejected(f, ambiguous: fromRead == 4);
+                Check(f.Puts == (fromRead == 4 ? 1 : 0), "Moved fork caused an unsafe or repeated vote");
+                if (fromRead == 1) Check(f.PrReads == 1, "A stale fork revision was offered for approval");
+            });
+        foreach (var missing in new[] { "fork-id", "fork-project" })
+            await test($"Reviewer vote rejects missing {missing} at final preflight", async () =>
+            {
+                using var f = new Fixture { Fork = true };
+                await f.Init();
+                f.Change = missing;
+                await Rejected(f);
+                Check(f.Puts == 0, "Incomplete fork identity reached vote API");
+            });
         foreach (var change in new[] { "hidden", "unmonitored", "changed-repo" })
             await test("Reviewer vote rejects " + change + " settings without a PUT", async () =>
             {
@@ -167,7 +193,8 @@ static class ReviewerVoteTests
         public readonly PrService Service;
         readonly HttpClient http;
         public int Vote, Puts, ReviewerReads, PrReads, DraftFromRead;
-        public bool AbsentSelf, IsAuthor, Draft;
+        public bool AbsentSelf, IsAuthor, Draft, Fork, MissingTargetSideSource;
+        public int ForkMovedFromRead;
         public string Change = "";
         public ReviewVoteTarget Expected = null!;
         public TaskCompletionSource? Hold;
@@ -238,6 +265,13 @@ static class ReviewerVoteTests
                 pr["createdBy"] = new JsonObject { ["id"] = IsAuthor ? UserId : OtherId, ["displayName"] = "Author" };
                 pr["lastMergeSourceCommit"] = new JsonObject { ["commitId"] = Change == "pre-merge-source" && PrReads >= 2 ? new string('f', 40) : Source };
                 pr["lastMergeTargetCommit"] = new JsonObject { ["commitId"] = Target };
+                if (Fork)
+                {
+                    var fork = JsonNode.Parse("""{"id":"fork-id","project":{"id":"fork-project"}}""")!;
+                    if (PrReads >= 2 && Change == "fork-id") fork["id"] = null;
+                    if (PrReads >= 2 && Change == "fork-project") fork["project"] = null;
+                    pr["forkSource"] = new JsonObject { ["repository"] = fork };
+                }
                 pr["reviewers"] = AbsentSelf ? new JsonArray() : new JsonArray(Reviewer());
                 if (Change == "missing-reviewers") pr.AsObject().Remove("reviewers");
                 if (Change == "pr-id") pr["pullRequestId"] = 999;
@@ -254,10 +288,14 @@ static class ReviewerVoteTests
             if (path.EndsWith("/refs"))
             {
                 var source = request.RequestUri.Query.Contains("fix");
+                var fork = path == "/offline/fork-project/_apis/git/repositories/fork-id/refs";
+                if (source && !fork && MissingTargetSideSource)
+                    return Json(new JsonObject { ["value"] = new JsonArray() });
+                var moved = fork && ForkMovedFromRead > 0 && PrReads >= ForkMovedFromRead;
                 return Json(new JsonObject { ["value"] = new JsonArray(new JsonObject
                 {
                     ["name"] = source ? "refs/heads/fix" : "refs/heads/main",
-                    ["objectId"] = source ? Change == "head-race" || Change == "post-head" && Puts > 0 ? new string('e', 40) : Source : Target,
+                    ["objectId"] = source ? moved || Change == "head-race" || Change == "post-head" && Puts > 0 ? new string('e', 40) : Source : Target,
                 }) });
             }
             if (path.EndsWith("/evaluations"))
