@@ -72,7 +72,8 @@ internal interface IMergeOrderGit
     Task<MergeOrderTrial> MergeAsync(string tip, string head, string strategy, CancellationToken ct);
 }
 
-internal sealed record MergeOrderTrial(string? Commit, string Status);
+internal sealed record MergeOrderTrial(string? Commit, string Status, string? Detail = null);
+internal sealed record MergeOrderExport(string[] Modules, int ExcludedSubmodules);
 
 internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
 {
@@ -190,6 +191,20 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
         if (result.ExitCode == 1) return new(null, "conflict");
         if (result.ExitCode != 0 || result.Overflow || !ObjectId.IsMatch(result.Text))
             return new(null, "unverified");
+        var changes = await RunAsync(["diff", "--raw", "-z", "--no-abbrev", "--no-ext-diff", "--no-textconv",
+            "--no-renames", "--ignore-submodules=none", tip, result.Text, "--"], ct, 8 * 1024 * 1024);
+        if (changes.ExitCode != 0 || changes.Overflow) return new(null, "unverified");
+        var entries = Encoding.Latin1.GetString(changes.Output).Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        if (entries.Length % 2 != 0) return new(null, "unverified");
+        for (var i = 0; i < entries.Length; i += 2)
+        {
+            var fields = entries[i].Split(' ');
+            if (fields.Length != 5 || fields[0].Length != 7 || fields[0][0] != ':' || fields[1].Length != 6 ||
+                !ObjectId.IsMatch(fields[2]) || !ObjectId.IsMatch(fields[3]))
+                return new(null, "unverified");
+            if (fields[0] == ":160000" || fields[1] == "160000")
+                return new(null, "unverified", "The candidate changes a submodule pin relative to the cumulative tip; submodule content is outside Go validation scope.");
+        }
         if (strategy == "squash")
         {
             var previousTree = await RunAsync(["rev-parse", "--verify", tip + "^{tree}"], ct);
@@ -206,11 +221,17 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
         return commit.ExitCode == 0 && ObjectId.IsMatch(commit.Text) ? new(commit.Text, "merged") : new(null, "unverified");
     }
 
-    internal async Task<string[]> ExportTreeAsync(string commit, string destination, CancellationToken ct)
+    internal async Task<MergeOrderExport> ExportTreeAsync(string commit, string destination, CancellationToken ct)
     {
         var listing = await RunAsync(["ls-tree", "-rz", "--full-tree", commit], ct, 8 * 1024 * 1024);
         if (listing.ExitCode != 0 || listing.Overflow) throw new InvalidDataException("Could not read the pinned tree within the validation inventory limit.");
         var files = ParseTree(listing.Output);
+        var modules = files.Where(file => !file.Submodule).Select(file => file.Path)
+            .Where(path => path.Split('/')[^1] == "go.mod" &&
+                !path.Split('/').SkipLast(1).Any(part => part is "vendor" or "testdata")).ToArray();
+        var submodules = files.Where(file => file.Submodule).ToArray();
+        if (submodules.Any(file => modules.Any(module => file.Path.StartsWith(module[..^"go.mod".Length], StringComparison.Ordinal))))
+            throw new InvalidDataException("A submodule is inside a tracked Go module; its content cannot be validated.");
         destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
         if (Directory.Exists(destination)) throw new InvalidDataException("The disposable tracked tree already exists.");
         Directory.CreateDirectory(destination);
@@ -235,8 +256,9 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
             var remaining = MaxTreeBytes;
             var header = new byte[96];
             var single = new byte[1];
-            foreach (var (path, id) in files)
+            foreach (var (path, id, submodule) in files)
             {
+                if (submodule) continue;
                 await requests.WriteLineAsync(id.AsMemory(), ct);
                 await requests.FlushAsync(ct);
                 var length = 0;
@@ -271,15 +293,14 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
             await blobs.WaitForExitAsync(CancellationToken.None);
             await stderr;
         }
-        return files.Select(file => file.Path).Where(path => path.Split('/')[^1] == "go.mod" &&
-            !path.Split('/').SkipLast(1).Any(part => part is "vendor" or "testdata")).ToArray();
+        return new(modules, submodules.Length);
     }
 
-    internal static (string Path, string Id)[] ParseTree(byte[] raw)
+    internal static (string Path, string Id, bool Submodule)[] ParseTree(byte[] raw)
     {
         var records = Utf8.GetString(raw).Split('\0', StringSplitOptions.RemoveEmptyEntries);
         if (records.Length > MaxFiles) throw new InvalidDataException("Tracked tree exceeds validation's file count limit.");
-        var result = new (string, string)[records.Length];
+        var result = new (string, string, bool)[records.Length];
         var paths = new Dictionary<string, (string Spelling, bool Directory)>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < records.Length; i++)
         {
@@ -288,8 +309,9 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
             if (tab == -1) throw new InvalidDataException("Invalid Git tree entry.");
             var fields = record[..tab].Split(' ');
             var path = record[(tab + 1)..];
-            if (fields.Length != 3 || fields[1] != "blob" || fields[0] is not ("100644" or "100755") || !ObjectId.IsMatch(fields[2]))
-                throw new InvalidDataException("Validation does not extract symlinks, submodules, or other non-regular tracked files.");
+            if (fields.Length != 3 || !ObjectId.IsMatch(fields[2]) ||
+                !((fields[1] == "blob" && fields[0] is "100644" or "100755") || (fields[1] == "commit" && fields[0] == "160000")))
+                throw new InvalidDataException("Validation does not extract symlinks or other unsupported tracked file types.");
             var parts = path.Split('/');
             if (path.Length > 1024 || parts.Length > 64 || parts.Any(p => !SafePathComponent(p)))
                 throw new InvalidDataException("Validation found a tracked path that cannot be safely extracted.");
@@ -304,7 +326,7 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
                     throw new InvalidDataException("Validation found case-colliding tracked paths or a file/directory collision.");
                 if (paths.Count > MaxFiles * 4) throw new InvalidDataException("Tracked tree exceeds validation's path inventory limit.");
             }
-            result[i] = (path, fields[2]);
+            result[i] = (path, fields[2], fields[0] == "160000");
         }
         return result;
     }

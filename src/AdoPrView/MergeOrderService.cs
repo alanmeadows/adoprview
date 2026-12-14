@@ -216,7 +216,8 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             }
             catch (InvalidOperationException) { return Result("stale", "The visible Needs Human group changed. Refresh and rerun."); }
             ct.ThrowIfCancellationRequested();
-            return Result("complete", "Best effort on pinned commits; not a guarantee of Azure DevOps merge behavior or permission.");
+            return Result("complete", "Best effort on pinned commits; not a guarantee of Azure DevOps merge behavior or permission. " +
+                "Submodule content is outside Go validation scope; submodule pin changes are left unranked.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -309,12 +310,12 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 var attempt = await git.MergeAsync(tip, c.Head, c.Strategy, ct);
                 if (attempt.Commit is null)
                 {
-                    rows[c.Key] = new(c.Key, attempt.Status, attempt.Status switch
+                    rows[c.Key] = new(c.Key, attempt.Status, attempt.Detail ?? (attempt.Status switch
                     {
                         "conflict" => "Git found a conflict at the cumulative prefix tried.",
                         "alreadyIncluded" => "The candidate adds no tree changes at the cumulative prefix tried.",
                         _ => "The local Git merge could not be verified.",
-                    }, c.Strategy, c.Assumed);
+                    }), c.Strategy, c.Assumed);
                     continue;
                 }
                 var check = await validator.CheckAsync(attempt.Commit, ct);

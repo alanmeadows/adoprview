@@ -133,6 +133,7 @@ internal static class MergeOrderTests
             }
         });
         await test("merge order simulates cumulative Git parents and conflicts without changing the fixture checkout", RealGitAsync);
+        await test("merge order excludes only unrelated submodules and leaves pin changes unranked", SubmodulesAsync);
         await test("merge order selects only the configured Go host and reports missing native tools", async () =>
         {
             var root = Directory.CreateTempSubdirectory("adoprview-merge-order-host-").FullName;
@@ -326,7 +327,7 @@ internal static class MergeOrderTests
             async Task<MergeOrderCommand> Probe(string commit, string dir)
             {
                 var modules = await git.ExportTreeAsync(commit, Path.Combine(work, dir), ct);
-                Check(modules.SequenceEqual(["go.mod"]), "The helper must only be analyzed as a dependency");
+                Check(modules.Modules.SequenceEqual(["go.mod"]), "The helper must only be analyzed as a dependency");
                 var result = await go.ListCgoPackagesAsync(work, dir, ct);
                 Check(result.ExitCode == 0 && !result.Overflow, "Could not probe the fixture: " + result.Error);
                 return result;
@@ -413,6 +414,161 @@ internal static class MergeOrderTests
     sealed class TrialValidator(Func<string, MergeOrderCheck> check) : IMergeOrderValidator
     {
         public Task<MergeOrderCheck> CheckAsync(string commit, CancellationToken ct) => Task.FromResult(check(commit));
+    }
+
+    static async Task SubmodulesAsync()
+    {
+        var root = Directory.CreateTempSubdirectory("adoprview-merge-order-submodules-").FullName;
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var ct = limit.Token;
+        try
+        {
+            var fixture = Directory.CreateDirectory(Path.Combine(root, "fixture")).FullName;
+            var source = new MergeOrderGit(fixture);
+            async Task<string> Git(params string[] args)
+            {
+                var result = await source.RunAsync(args, ct);
+                Check(result.ExitCode == 0, string.Join(" ", args) + ": " + result.Error);
+                return result.Text;
+            }
+            void Write(string path, string content)
+            {
+                var full = Path.Combine(fixture, path);
+                Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+                File.WriteAllText(full, content);
+            }
+            async Task<string> CommitIndex(string name) =>
+                await Git("commit-tree", await Git("write-tree"), "-p", await Git("rev-parse", "HEAD"), "-m", name);
+            var pin = new string('1', 40);
+            var nextPin = new string('2', 40);
+            await Git("init", "--template=", "--initial-branch=main", "--object-format=sha1");
+            Write(@"app\go.mod", "module synthetic.example/app\n\ngo 1.20\n");
+            Write(@"app\app.go", "package app\n\nconst Value = 1\n");
+            Write(".gitmodules", "[submodule \"external\"]\n\tpath = external\n\turl = https://synthetic.invalid/never-fetch\n");
+            await Git("add", ".");
+            await Git("update-index", "--add", "--cacheinfo", $"160000,{pin},external");
+            await Git("commit", "-m", "baseline with unrelated missing submodule object");
+            var baseline = await Git("rev-parse", "HEAD");
+            await Git("update-index", "--cacheinfo", $"160000,{nextPin},external");
+            var changedPin = await CommitIndex("changed submodule pin");
+            await Git("read-tree", baseline);
+            await Git("update-index", "--force-remove", "external");
+            var removedPin = await CommitIndex("removed submodule");
+            var blob = await Git("rev-parse", $"{baseline}:app/app.go");
+            await Git("update-index", "--add", "--cacheinfo", $"100644,{blob},external");
+            var replacedPin = await CommitIndex("submodule replaced by regular file");
+            await Git("read-tree", baseline);
+            await Git("update-index", "--add", "--cacheinfo", $"160000,{pin},additional");
+            var addedPin = await CommitIndex("added submodule");
+            await Git("read-tree", baseline);
+            await Git("update-index", "--add", "--cacheinfo", $"160000,{pin},app/dependency");
+            var insideModule = await CommitIndex("submodule inside module");
+            await Git("read-tree", baseline);
+            var modBlob = await Git("rev-parse", $"{baseline}:app/go.mod");
+            await Git("update-index", "--add", "--cacheinfo", $"100644,{modBlob},go.mod");
+            var rootModule = await CommitIndex("root module contains submodule");
+            await Git("read-tree", baseline);
+            Write(@"app\go.mod", "module synthetic.example/app\n\ngo 1.20\n\nrequire synthetic.example/external v0.0.0\nreplace synthetic.example/external => ../external\n");
+            await Git("add", "app/go.mod");
+            var replacement = await CommitIndex("replacement into excluded submodule");
+            await Git("read-tree", baseline);
+            Write(@"app\go.mod", "module synthetic.example/app\n\ngo 1.20\n");
+            Write(@"app\first.go", "package app\n\nconst First = 2\n");
+            await Git("add", "app/first.go");
+            var first = await CommitIndex("independent first");
+            await Git("read-tree", baseline);
+            Write(@"app\second.go", "package app\n\nconst Second = 3\n");
+            await Git("add", "app/second.go");
+            var second = await CommitIndex("independent second");
+            var status = await Git("status", "--short");
+
+            var isolated = Directory.CreateDirectory(Path.Combine(root, "isolated")).FullName;
+            var git = new MergeOrderGit(isolated);
+            await git.InitAsync(ct);
+            var objects = Path.Combine(fixture, ".git", "objects");
+            foreach (var file in Directory.EnumerateFiles(objects, "*", SearchOption.AllDirectories))
+            {
+                var target = Path.Combine(isolated, "objects", Path.GetRelativePath(objects, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(file, target);
+            }
+            foreach (var commit in new[] { baseline, changedPin })
+            {
+                var destination = Path.Combine(root, commit);
+                var tree = await git.ExportTreeAsync(commit, destination, ct);
+                Check(tree.Modules.SequenceEqual(["app/go.mod"]) && tree.ExcludedSubmodules == 1, "Wrong module/submodule scope");
+                Check(!Path.Exists(Path.Combine(destination, "external")) &&
+                    (await git.RunAsync(["cat-file", "-e", commit == baseline ? pin : nextPin], ct)).ExitCode != 0,
+                    "Excluded submodule was materialized or fetched");
+            }
+            var validatorRoot = Path.Combine(root, "validator");
+            var unavailable = new MergeOrderLocal(git, validatorRoot, ("windows-native", null), root);
+            foreach (var commit in new[] { insideModule, rootModule })
+            {
+                var check = await unavailable.CheckAsync(commit, ct);
+                Check(check.Status == "unavailable" && check.Detail.Contains("inside a tracked Go module"), check.Detail);
+            }
+            foreach (var commit in new[] { changedPin, removedPin, replacedPin, addedPin })
+            foreach (var strategy in new[] { "squash", "noFastForward" })
+            {
+                var merge = await git.MergeAsync(baseline, commit, strategy, ct);
+                Check(merge.Commit is null && merge.Status == "unverified" && merge.Detail?.Contains("submodule pin") == true,
+                    "A submodule pin change was not explicitly excluded");
+            }
+            var fromOlderTarget = await git.MergeAsync(changedPin, first, "squash", ct);
+            Check(fromOlderTarget.Commit is not null, "An unrelated PR based on an older target was excluded");
+            var retainedPin = await git.RunAsync(["rev-parse", fromOlderTarget.Commit! + ":external"], ct);
+            Check(retainedPin.Text == nextPin, "The unrelated merge changed the target's newer pin");
+            var rows = new Dictionary<string, MergeOrderRow>();
+            MergeOrderCandidate[] candidates = [
+                new("p1", "pin", changedPin, baseline, "squash", false),
+                new("p2", "first", first, baseline, "squash", false),
+                new("p3", "second", second, baseline, "noFastForward", false),
+            ];
+            async Task Plan(IMergeOrderValidator validator)
+            {
+                rows.Clear();
+                var result = await MergeOrderService.PlanAndTrialAsync(baseline, candidates, rows, git, validator,
+                    (ids, hints, _) =>
+                    {
+                        Check(ids.SequenceEqual(["p1", "p2", "p3"]) && hints.Count() == 3,
+                            "Unexpected model metadata; only opaque IDs and structural hints belong here");
+                        return Task.FromResult("""{"order":["p1","p2","p3"]}""");
+                    }, (_, _) => { }, _ => { }, ct);
+                Check(result.Order.SequenceEqual(["first", "second"]) && !result.ValidationUnavailable &&
+                    rows["pin"].Status == "unverified" && rows["pin"].Detail.Contains("submodule pin"),
+                    "A pin change blocked unrelated candidates or earned a rank");
+            }
+            await Plan(new TrialValidator(_ => new("passed", "fixture pass")));
+            if (Environment.GetEnvironmentVariable("ADOPRVIEW_MERGE_ORDER_REAL_GO") is { } backend)
+            {
+                var host = backend == "windows-native" ? (backend, (string?)null) : ("wsl", backend);
+                var real = new MergeOrderLocal(git, validatorRoot, host);
+                var ready = await real.PrepareAsync(ct);
+                Check(ready.Status == "passed", ready.Detail);
+                var passed = await real.CheckAsync(baseline, ct);
+                Check(passed.Status == "passed" && passed.Detail.Contains("Excluded 1 unrelated submodule") &&
+                    !passed.Detail.Contains("external"), passed.Detail);
+                await Plan(real);
+                Check(rows["first"].Detail.Contains("Excluded 1 unrelated submodule") &&
+                    rows["second"].Detail.Contains("Excluded 1 unrelated submodule"), "Passing steps hid excluded scope");
+                var replaced = await real.CheckAsync(replacement, ct);
+                Check(replaced.Status == "unavailable" && replaced.Detail.Contains("local replacement"), replaced.Detail);
+            }
+            foreach (var path in new[] { "../bad", "sub/COM1.txt", "sub/alias~1.txt", "sub/bad:stream", "sub/dot." })
+                Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes($"160000 commit {pin}\t{path}\0")));
+            foreach (var pair in new[] {
+                $"160000 commit {pin}\tDir\0" + $"100644 blob {blob}\tdir/a\0",
+                $"100644 blob {blob}\tdir/a\0" + $"160000 commit {pin}\tdir\0",
+                $"160000 commit {pin}\tlink\0" + $"160000 commit {pin}\tLINK\0",
+            })
+                Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes(pair)));
+            Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(
+                Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat($"160000 commit {pin}\tlink\0", 20_001)))));
+            Check(await Git("rev-parse", "HEAD") == baseline && await Git("status", "--short") == status,
+                "Analysis modified the fixture checkout, index or refs");
+        }
+        finally { await MergeOrderGit.DeleteOwnedDirectoryAsync(root); }
     }
 
     static async Task RealGitAsync()
@@ -527,11 +683,11 @@ internal static class MergeOrderTests
 
             var destination = Path.Combine(root, "tracked-tree");
             var modules = await git.ExportTreeAsync(next.Commit!, destination, ct);
-            Check(modules.SequenceEqual(["go.mod", "nested/go.mod"]), "Tracked module inventory was incomplete or included fixtures");
+            Check(modules.Modules.SequenceEqual(["go.mod", "nested/go.mod"]), "Tracked module inventory was incomplete or included fixtures");
             Check(File.ReadAllBytes(Path.Combine(destination, "raw.bin")).SequenceEqual(new byte[] { 0, 13, 10, 255, 128 }),
                 "Materialization used attributes or converted blob bytes");
             Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes($"120000 blob {first}\tbad\0")));
-            Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes($"160000 commit {first}\tbad\0")));
+            Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes($"160000 blob {first}\tbad\0")));
             foreach (var path in new[] { "../bad", "sub/COM1.txt", "sub/alias~1.txt", "sub/bad:stream", "sub/dot." })
                 Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes($"100644 blob {first}\t{path}\0")));
             Reject<InvalidDataException>(() => MergeOrderGit.ParseTree(Encoding.UTF8.GetBytes($"100644 blob {first}\tDir/a\0" +

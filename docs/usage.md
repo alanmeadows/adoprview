@@ -251,7 +251,12 @@ instead of ranking a check that skips it.
 Go uses vendored dependencies or reads the
 default Go download cache (`~/go/pkg/mod/cache/download`) as a local file
 proxy, writing only to disposable Go caches. Uncached dependencies, external
-local replacements, symlinks and submodules can make validation unavailable.
+local replacements and symlinks can make validation unavailable. Submodules
+outside the discovered Go modules are excluded without fetching or extracting
+their content; successful step details show that exclusion. A submodule inside
+a checked module, or a local replacement into an excluded submodule, makes
+validation unavailable. PRs that change submodule pins relative to the
+cumulative tip remain explicitly unranked while unrelated PRs can continue.
 The app limits tracked tree size, module count and runtime, but this is **not
 a security sandbox** or a hard host memory or disk quota. Only enable it for
 repositories and installed tools you trust.
