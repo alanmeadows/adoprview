@@ -208,11 +208,18 @@ static class PopPaneTests
                 if (surfaces.Count > 1)
                 {
                     var ready = popupReady;
+                    ulong? popupNavigationId = null;
+                    core.NavigationStarting += (_, e) =>
+                    {
+                        if (e.Uri == "https://login.microsoftonline.com/offline-popup")
+                            popupNavigationId = e.NavigationId;
+                    };
                     core.NavigationCompleted += (_, e) =>
                     {
-                        if (core.Source != "https://login.microsoftonline.com/offline-popup") return;
+                        if (e.NavigationId != popupNavigationId) return;
                         if (e.IsSuccess && e.HttpStatusCode == 200) ready.TrySetResult(core);
-                        else ready.TrySetException(new Exception("Synthetic sign-in popup did not load successfully."));
+                        else ready.TrySetException(new Exception(
+                            $"Synthetic sign-in popup did not load successfully (NavigationId={e.NavigationId}, IsSuccess={e.IsSuccess}, HttpStatusCode={e.HttpStatusCode}, WebErrorStatus={e.WebErrorStatus})."));
                     };
                 }
             };

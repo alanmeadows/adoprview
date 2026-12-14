@@ -567,9 +567,11 @@ returns its opener to a synthetic PR page, and closes. The dashboard must stay
 visible; this return must not infer a satisfied PoP policy. Trace assertions
 require successful HTTP 200 navigation to the exact synthetic callback and
 opener return pages, not just a navigation-completed event. Popup readiness is
-owned by that popup and requires its exact initial synthetic page with HTTP 200;
+owned by that popup and correlates the exact initial synthetic page's
+`NavigationStarting` and `NavigationCompleted` IDs, requiring HTTP 200 success;
 initialization or late events from an earlier popup cannot release the next
-iteration. The fixture checks the current popup identity and live opener before
+iteration. Matching failures report only navigation ID, success, HTTP status and
+WebView error status, not URLs. The fixture checks the current popup identity and live opener before
 and after the redirect, and logs the Evergreen runtime version for CI diagnosis.
 They also
 check deferred close/disposal ordering, stale-selection decisions, safe handled
