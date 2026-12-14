@@ -26,7 +26,7 @@ public sealed partial class UpdateService
     readonly object _gate = new();
     Task<UpdateState>? _check;
     CancellationToken _checkToken;
-    long _checkGeneration;
+    readonly SemaphoreSlim _checkGate = new(1, 1);
     Installer? _installer;
     FileStream? _lock;
     string? _staged;
@@ -59,16 +59,21 @@ public sealed partial class UpdateService
         {
             if (_check is { IsCompleted: false } && _checkToken == ct) return _check;
             _checkToken = ct;
-            return _check = CheckCoreAsync(ct, ++_checkGeneration);
+            return _check = CheckSerialAsync(ct);
         }
     }
 
-    async Task<UpdateState> CheckCoreAsync(CancellationToken ct, long generation)
+    async Task<UpdateState> CheckSerialAsync(CancellationToken ct)
+    {
+        await _checkGate.WaitAsync(ct);
+        try { return await CheckCoreAsync(ct); }
+        finally { _checkGate.Release(); }
+    }
+
+    async Task<UpdateState> CheckCoreAsync(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
         string? latest = null, releaseUrl = null;
-        Installer? installer = null;
-        UpdateState state;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -78,28 +83,25 @@ public sealed partial class UpdateService
             using var response = await _http.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode)
                 throw new InvalidOperationException($"GitHub returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).");
-            var release = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token))!;
+            var json = await response.Content.ReadAsStringAsync(timeout.Token);
+            ct.ThrowIfCancellationRequested();
+            var release = JsonNode.Parse(json)!;
             var tag = (string?)release["tag_name"] ?? "";
             var match = TagPattern().Match(tag);
             if (!match.Success) throw new InvalidOperationException($"Latest release tag '{tag}' is not in vMAJOR.MINOR.PATCH form.");
             var version = new Version(int.Parse(match.Groups[1].Value), int.Parse(match.Groups[2].Value), int.Parse(match.Groups[3].Value));
             latest = version.ToString(3);
             releaseUrl = (string?)release["html_url"];
-            if (version > _current) installer = FindInstaller(release, tag);
-            state = new(_current.ToString(3), latest, installer is not null, installer is not null && IsInstalledCopy(), releaseUrl, now, null);
+            _installer = null;
+            if (version <= _current) return Current = new(_current.ToString(3), latest, false, false, releaseUrl, now, null);
+            _installer = FindInstaller(release, tag);
+            return Current = new(_current.ToString(3), latest, true, IsInstalledCopy(), releaseUrl, now, null);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            installer = null;
+            _installer = null;
             var error = ex is OperationCanceledException ? "Timed out checking for updates." : "Update check failed: " + ex.Message;
-            state = new(_current.ToString(3), latest, false, false, releaseUrl, now, error);
-        }
-        lock (_gate)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (generation != _checkGeneration) return Current;
-            _installer = installer;
-            return Current = state;
+            return Current = new(_current.ToString(3), latest, false, false, releaseUrl, now, error);
         }
     }
 
@@ -134,13 +136,9 @@ public sealed partial class UpdateService
 
     public async Task<string> DownloadAsync(CancellationToken ct)
     {
-        Installer installer;
-        lock (_gate)
-        {
-            if (!Current.Available || !Current.CanInstall || _installer is null)
-                throw new InvalidOperationException("No installable update is available.");
-            installer = _installer;
-        }
+        var installer = _installer;
+        if (!Current.Available || !Current.CanInstall || installer is null)
+            throw new InvalidOperationException("No installable update is available.");
         if (!IsInstalledCopy())
             throw new InvalidOperationException("This copy is no longer the installed app; upgrade it manually from the release page.");
         lock (_gate)

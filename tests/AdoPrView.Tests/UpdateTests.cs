@@ -85,18 +85,34 @@ static class UpdateTests
         {
             var (service, handler, first) = HoldFirstCheck();
             using var lifetime = new CancellationTokenSource();
-            var initial = service.Current;
             var automatic = service.CheckAsync(lifetime.Token);
             var manual = service.CheckAsync(lifetime.Token);
             lifetime.Cancel();
+            var replacement = service.CheckAsync(default);
+            Check(handler.Calls == 1 && !replacement.IsCompleted, "Replacement check overlapped the canceled request");
             first.SetResult(ReleaseResponse("v0.2.0"));
             foreach (var check in new[] { automatic, manual })
             {
                 try { await check; Check(false, "Canceled check returned a state"); }
                 catch (OperationCanceledException) { }
             }
-            Check(handler.Calls == 1 && service.Current == initial, "Canceled request published state");
-            Check((await service.CheckAsync(default)).Latest == "0.3.0", "Replacement lifetime could not check again");
+            Check((await replacement).Latest == "0.3.0" && handler.Calls == 2,
+                "Replacement lifetime could not check again");
+        });
+        await test("update check cancellation while queued does not release the active check", async () =>
+        {
+            var (service, handler, first) = HoldFirstCheck();
+            var active = service.CheckAsync(default);
+            using var queuedLifetime = new CancellationTokenSource();
+            var queued = service.CheckAsync(queuedLifetime.Token);
+            queuedLifetime.Cancel();
+            try { await queued; Check(false, "Canceled queued check returned a state"); }
+            catch (OperationCanceledException) { }
+            var replacement = service.CheckAsync(default);
+            Check(handler.Calls == 1 && !replacement.IsCompleted, "Canceled waiter allowed overlapping checks");
+            first.SetResult(ReleaseResponse("v0.2.0"));
+            Check((await active).Latest == "0.2.0" && (await replacement).Latest == "0.3.0" && handler.Calls == 2,
+                "Queued cancellation prevented the replacement check");
         });
         await test("update check from a replaced lifetime cannot publish a late response", () => InDir(async dir =>
         {
@@ -104,11 +120,12 @@ static class UpdateTests
             using var old = new CancellationTokenSource();
             var pending = service.CheckAsync(old.Token);
             var replacement = service.CheckAsync(default);
-            Check(handler.Calls == 2, "Replacement lifetime joined the previous request");
-            var current = await replacement;
+            Check(handler.Calls == 1 && !replacement.IsCompleted, "Replacement lifetime overlapped the previous request");
             first.SetResult(ReleaseResponse("v0.1.3"));
-            Check(await pending == current && current is { Latest: "0.3.0", CanInstall: true } && service.Current == current,
-                "Late response displaced the replacement check");
+            Check((await pending).Latest == "0.1.3", "Previous lifetime returned the wrong release");
+            var current = await replacement;
+            Check(handler.Calls == 2 && current is { Latest: "0.3.0", CanInstall: true } && service.Current == current,
+                "Replacement lifetime did not publish its fresh result");
             var path = await service.DownloadAsync(default);
             Check(Path.GetFileName(path) == "AdoPrView-v0.3.0-win-x64-setup.exe", "Late response displaced the replacement installer");
             service.Abandon(path);
