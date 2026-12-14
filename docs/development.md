@@ -114,6 +114,12 @@ cover active native jobs and WSL runs with pending history or cleanup.
 
 ## Offline checks
 
+The serialized dashboard poll loop waits for targeted PR actions to release the
+refresh gate, so Refresh now and settings wakes are not deferred until the next
+poll interval. Other refresh callers still skip a busy gate by default.
+`ADOPRVIEW_TEST_FILTER=Queued refresh|Auto-complete` exercises this behavior with
+a held synthetic PATCH, including sticky reorder requests and settings reload.
+
 PR video uses Windows media APIs through the Windows SDK target framework,
 not bundled FFmpeg or downloaded voice models. Azure Speech uses bounded REST
 requests authenticated by the user's Windows Azure CLI, independently of

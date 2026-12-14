@@ -147,6 +147,44 @@ static class AutoCompleteTests
             await first;
             Check(f.Patches == 1, "Duplicate reached transport");
         });
+        await QueuedRefresh(test, reorder: true);
+        await QueuedRefresh(test, reorder: false);
+        await test("Queued refresh opt-in preserves default skip-on-busy and sticky reorder", async () =>
+        {
+            using var f = new Fixture { Hold = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+            var action = f.Service.SetAutoCompleteAsync("repo-id:123", true);
+            await f.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            try
+            {
+                await f.Service.RefreshAsync(reorder: true).WaitAsync(TimeSpan.FromSeconds(5));
+                Check(f.Service.Current.LastRefresh is null && f.Service.Current.OrderRevision == 19, "Default refresh no longer skips a busy gate");
+            }
+            finally { f.Hold.SetResult(); }
+            await action.WaitAsync(TimeSpan.FromSeconds(5));
+            await f.Service.RefreshAsync(waitForGate: true).WaitAsync(TimeSpan.FromSeconds(5));
+            Check(f.Service.Current.LastRefresh is not null && f.Service.Current.OrderRevision == 20, "Skipped refresh lost its sticky reorder request");
+        });
+    }
+
+    static async Task QueuedRefresh(Func<string, Func<Task>, Task> test, bool reorder)
+    {
+        await test("Queued refresh " + (reorder ? "reorders" : "reloads settings") + " after a targeted action without another poll", async () =>
+        {
+            using var f = new Fixture { Hold = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+            var action = f.Service.SetAutoCompleteAsync("repo-id:123", true);
+            await f.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var refresh = f.Service.RefreshAsync(reorder: reorder, waitForGate: true);
+            try
+            {
+                Check(!refresh.IsCompleted, "Polling refresh was dropped while a targeted action held the gate");
+                Check(f.Service.Current.LastRefresh is null && f.Service.Current.OrderRevision == 19, "Refresh ran before the action completed");
+            }
+            finally { f.Hold.SetResult(); }
+            await Task.WhenAll(action, refresh).WaitAsync(TimeSpan.FromSeconds(5));
+            Check(f.Service.Current.LastRefresh is not null && f.Service.Current.Error is null, "Queued refresh did not run");
+            Check(f.Service.Current.Prs.Count == 0, "Queued refresh did not reload the current empty repository settings");
+            Check(f.Service.Current.OrderRevision == (reorder ? 20 : 19), "Queued refresh lost or invented a reorder request");
+        });
     }
 
     sealed class Fixture : IDisposable
