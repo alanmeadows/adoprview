@@ -32,6 +32,83 @@ static class AutoCompleteTests
             Check(result.AutoCompleteBy is null && result.HumanActions.Contains("autocomplete"), "Cancellation did not restore actionable state");
             Check(result.Gates["autocomplete"].State == "human" && f.Patches == 2, "Wrong cancelled gate or duplicate request");
         });
+        foreach (var status in new[] { "active", "completed" })
+        foreach (var option in new[] { "mergeStrategy", "deleteSourceBranch", "transitionWorkItems" })
+            await test($"Auto-complete reports explicit {option} mismatch on {status} read-back without replay or rollback", async () =>
+            {
+                using var f = new Fixture { Status = status, CompletionOptions = new JsonObject() };
+                f.Store.Current.Repos.Add(new RepoRef { Org = "offline", Project = "project", Repo = "repo", RepoId = "repo-id", ProjectId = "project-id" });
+                f.CompletionOptions[option] = option == "mergeStrategy" ? JsonValue.Create("rebase") : JsonValue.Create(false);
+                try { await f.Service.SetAutoCompleteAsync("repo-id:123", true); throw new Exception("Different merge options confirmed"); }
+                catch (InvalidOperationException ex) { Check(ex.Message.Contains("different auto-complete merge options"), "Missing option mismatch feedback"); }
+                if (status == "active")
+                {
+                    var actual = f.Service.Find("repo-id:123");
+                    Check(actual.AutoCompleteBy == "Offline Reviewer" && actual.MergeStrategy == (option == "mergeStrategy" ? "rebase" : "") &&
+                        actual.AutoCompleteDeleteSourceBranch == (option == "deleteSourceBranch" ? false : null) &&
+                        actual.AutoCompleteTransitionWorkItems == (option == "transitionWorkItems" ? false : null),
+                        "Mismatch discarded actual server state");
+                }
+                else Check(f.Service.Current.Completed.Single().Id == 123 && f.Service.Current.Prs.All(p => p.Id != 123),
+                    "Mismatch discarded terminal state");
+                Check(f.Patches == 1 && f.Reads == 1 && ReferenceEquals(f.Neighbor, f.Service.Find("repo-id:456")),
+                    "Mismatch retried, rolled back, or changed neighbor");
+            });
+        foreach (var options in new JsonObject?[]
+        {
+            null,
+            new(),
+            new() { ["mergeStrategy"] = "SQUASH", ["deleteSourceBranch"] = true, ["transitionWorkItems"] = true },
+            new() { ["deleteSourceBranch"] = true },
+        })
+            await test("Auto-complete accepts omitted or matching options and another confirmed setter", async () =>
+            {
+                using var f = new Fixture { CompletionOptions = options, SetterId = "22222222-2222-2222-2222-222222222222" };
+                var result = await f.Service.SetAutoCompleteAsync("repo-id:123", true);
+                Check(result.AutoCompleteBy == "Offline Reviewer" && f.Patches == 1 && f.Reads == 1,
+                    "Compatible read-back was rejected");
+            });
+        foreach (var option in new[] { "deleteSourceBranch", "transitionWorkItems" })
+            await test($"Auto-complete rejects explicit {option} enabled when disabled in request", async () =>
+            {
+                using var f = new Fixture { CompletionOptions = new JsonObject { [option] = true } };
+                f.Store.Current.AutoComplete.DeleteSourceBranch = false;
+                f.Store.Current.AutoComplete.TransitionWorkItems = false;
+                try { await f.Service.SetAutoCompleteAsync("repo-id:123", true); throw new Exception("Opposing enabled option confirmed"); }
+                catch (InvalidOperationException ex) { Check(ex.Message.Contains("different auto-complete merge options"), "Missing option mismatch feedback"); }
+                Check(f.Patches == 1 && f.Reads == 1 && f.Service.Find("repo-id:123").AutoCompleteBy is not null,
+                    "Opposing option replayed request or discarded actual state");
+            });
+        foreach (var mismatch in new[] { false, true })
+            await test("Auto-complete compares read-back to sent options despite later settings changes", async () =>
+            {
+                using var f = new Fixture
+                {
+                    CompletionOptions = new JsonObject { ["mergeStrategy"] = mismatch ? "rebase" : "squash",
+                        ["deleteSourceBranch"] = mismatch ? false : true, ["transitionWorkItems"] = mismatch ? false : true },
+                };
+                f.AfterPatch = () =>
+                {
+                    f.Store.Current.AutoComplete.MergeStrategy = "rebase";
+                    f.Store.Current.AutoComplete.DeleteSourceBranch = false;
+                    f.Store.Current.AutoComplete.TransitionWorkItems = false;
+                };
+                try
+                {
+                    await f.Service.SetAutoCompleteAsync("repo-id:123", true);
+                    Check(!mismatch, "Compared to changed settings instead of sent options");
+                }
+                catch (InvalidOperationException ex) when (mismatch)
+                { Check(ex.Message.Contains("different auto-complete merge options"), "Wrong mismatch feedback"); }
+                Check(f.Patches == 1 && f.Reads == 1, "Settings change replayed request");
+            });
+        await test("Auto-complete cancellation ignores retained completion options", async () =>
+        {
+            using var f = new Fixture { CompletionOptions = new JsonObject
+                { ["mergeStrategy"] = "rebase", ["deleteSourceBranch"] = false, ["transitionWorkItems"] = false } };
+            var result = await f.Service.SetAutoCompleteAsync("repo-id:123", false);
+            Check(result.AutoCompleteBy is null && f.Patches == 1, "Cancellation checked unused options");
+        });
         foreach (var failure in new[] { "patch", "get", "mismatch", "identity" })
             await test("Auto-complete " + failure + " failure is not confirmed success and writes are never retried", async () =>
             {
@@ -80,6 +157,9 @@ static class AutoCompleteTests
         readonly HttpClient http;
         public bool Set;
         public string Failure = "", DisplayName = "Offline Reviewer", Status = "active";
+        public string SetterId = UserId;
+        public JsonObject? CompletionOptions = new() { ["mergeStrategy"] = "squash" };
+        public Action? AfterPatch;
         public int Patches, Reads;
         public TaskCompletionSource? Hold;
         public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -105,13 +185,14 @@ static class AutoCompleteTests
                     if (enable)
                     {
                         Check(body["completionOptions"]!["mergeStrategy"]!.GetValue<string>() == "squash" &&
-                            body["completionOptions"]!["deleteSourceBranch"]!.GetValue<bool>() &&
-                            body["completionOptions"]!["transitionWorkItems"]!.GetValue<bool>(), "Existing merge options changed");
+                            body["completionOptions"]!["deleteSourceBranch"]!.GetValue<bool>() == Store.Current.AutoComplete.DeleteSourceBranch &&
+                            body["completionOptions"]!["transitionWorkItems"]!.GetValue<bool>() == Store.Current.AutoComplete.TransitionWorkItems, "Existing merge options changed");
                     }
                     Entered.TrySetResult();
                     if (Hold is not null) await Hold.Task;
                     if (Failure == "patch") return Json("{}", HttpStatusCode.ServiceUnavailable);
                     if (Failure != "mismatch") Set = enable;
+                    AfterPatch?.Invoke();
                     return Json("{}");
                 }
                 Check(request.Method == HttpMethod.Get, "Unexpected mutation");
@@ -124,9 +205,9 @@ static class AutoCompleteTests
                     var pr = JsonNode.Parse("""{"pullRequestId":123,"status":"active","title":"Offline PR","sourceRefName":"refs/heads/fix","targetRefName":"refs/heads/main","mergeStatus":"succeeded","repository":{"id":"repo-id","name":"repo","project":{"id":"project-id"}}}""")!;
                     if (Failure == "identity") pr["pullRequestId"] = 999;
                     pr["status"] = Status;
-                    if (Status != "active") pr["closedDate"] = "2026-10-31T00:00:00Z";
-                    if (Set) pr["completionOptions"] = new JsonObject { ["mergeStrategy"] = "squash" };
-                    if (Set) pr["autoCompleteSetBy"] = new JsonObject { ["id"] = Failure == "empty-id" ? "" : UserId, ["displayName"] = DisplayName };
+                    if (Status != "active") pr["closedDate"] = DateTimeOffset.UtcNow.ToString("O");
+                    pr["completionOptions"] = CompletionOptions?.DeepClone();
+                    if (Set) pr["autoCompleteSetBy"] = new JsonObject { ["id"] = Failure == "empty-id" ? "" : SetterId, ["displayName"] = DisplayName };
                     return Json(pr.ToJsonString());
                 }
                 if (path.EndsWith("/refs")) return Json("""{"value":[{"name":"refs/heads/main","objectId":"1111111111111111111111111111111111111111"}]}""");
