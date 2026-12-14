@@ -692,6 +692,10 @@ source inspection, not a local checkout, and never starts Fix or changes ADO.
 Copilot must provide the exact `claude-opus-5.5` model; there is no silent model
 or robotic voice fallback.
 
+Each new video request opens its progress and Cancel controls, including after
+first-use Speech setup. You can collapse it while generation continues; progress
+updates respect that choice.
+
 On first use, choose a subscription and **Find compatible resources**. The app
 first checks its bundled Copilot runtime, real-cat catalog/hashes and Windows
 H.264/AAC encoders. Successful local checks are reused across generations; no

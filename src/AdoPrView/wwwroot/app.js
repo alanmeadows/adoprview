@@ -795,6 +795,12 @@ function updateVideo(r) {
     $('.video-evidence', card).innerHTML = r.evidence.map(x => `<p>${esc(x)}</p>`).join('');
     $('.video-coverage', card).innerHTML = r.coverage.map(x => `<p>${esc(x)}</p>`).join('');
     const content = $('.video-content', card), active = videoActive(r);
+    const disclosure = card.closest('.assistance-video');
+    if (disclosure) {
+      if (!old || old.requestId !== r.requestId) disclosure.open = true;
+      const summary = $(':scope > summary', disclosure);
+      summary.textContent = summary.textContent.replace(/ · generating$/, '') + (active ? ' · generating' : '');
+    }
     // Keep an existing player's DOM/audio/seek position while unrelated status events arrive.
     if (!old || old.requestId !== r.requestId || old.status !== r.status) content.innerHTML = videoContent(r);
     content.setAttribute('aria-busy', active);
