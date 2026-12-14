@@ -533,6 +533,66 @@ internal static class NativeFixTests
             }
         });
 
+        await test("Native Fix late Stop preserves finished outcomes and durable recovery", async () =>
+        {
+            static async Task Settle(CopilotRunService service, string runId)
+            {
+                var entries = (System.Collections.IDictionary)typeof(CopilotRunService)
+                    .GetField("runs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                    .GetValue(service)!;
+                var entry = entries[runId]!;
+                await ((Task)entry.GetType().GetField("Completion")!.GetValue(entry)!)
+                    .WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            foreach (var (terminal, code) in new[] { ("completed", 0), ("failed", 1), ("cancelled", 143) })
+            {
+                var directory = Path.Combine(Environment.CurrentDirectory, ".native-fix-fixture-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(directory);
+                var spec = Spec(directory);
+                try
+                {
+                    var receipt = new NativeFixSupervisor.Receipt(spec.RunId, spec.Token, spec.SessionId,
+                        Environment.ProcessId, 1, code, code == 0 ? null : "Synthetic exit diagnostic", true);
+                    NativeFixSupervisor.Write(NativeFixSupervisor.FilePath(spec, "receipt.json"), receipt);
+                    File.WriteAllText(NativeFixSupervisor.FilePath(spec, "stdout.log"), "Retained synthetic output\n");
+                    File.WriteAllText(Path.Combine(spec.Worktree, "user-edit.txt"), "Retained synthetic edit");
+                    Save(directory, spec);
+                    var marker = Path.Combine(directory, spec.RunId + ".cancelled");
+                    if (terminal == "cancelled") File.WriteAllText(marker, "");
+                    await using (var service = new CopilotRunService(stateDirectory: directory))
+                    {
+                        await service.RecoverAsync();
+                        await Settle(service, spec.RunId);
+                        var before = service.Get(spec.RunId)!;
+                        Check(before.Status == terminal && before.ExitCode == code && !before.MayBeRunning,
+                            "Synthetic receipt did not establish the expected terminal outcome");
+                        var saved = File.ReadAllText(Path.Combine(directory, spec.RunId + ".json"));
+                        for (var attempt = 0; attempt < 2; attempt++)
+                        {
+                            var stopped = await service.CancelAsync(before.Key, before.RunId)
+                                .WaitAsync(TimeSpan.FromSeconds(5));
+                            Check(stopped == before, "Late Stop changed a finished native outcome or its diagnostics/output");
+                            Check(File.Exists(marker) == (terminal == "cancelled") &&
+                                !File.Exists(NativeFixSupervisor.FilePath(spec, "cancel.json")),
+                                "Late Stop wrote a new cancellation intent for a finished run");
+                            Check(File.ReadAllText(Path.Combine(directory, spec.RunId + ".json")) == saved,
+                                "Late Stop rewrote the durable terminal record");
+                        }
+                    }
+                    await using var reopened = new CopilotRunService(stateDirectory: directory);
+                    await reopened.RecoverAsync();
+                    await Settle(reopened, spec.RunId);
+                    Check(reopened.Get(spec.RunId) is { MayBeRunning: false, ResumeAttempts: 0, WorktreeRetained: true } restored &&
+                        restored.Status == terminal && restored.ExitCode == code &&
+                        restored.Error == receipt.Error && restored.Output.Contains("Retained synthetic output") &&
+                        File.ReadAllText(Path.Combine(spec.Worktree, "user-edit.txt")) == "Retained synthetic edit",
+                        "Reopening after late Stop lost the real exit outcome, diagnostics, output or retained work");
+                }
+                finally { Directory.Delete(directory, true); }
+            }
+        });
+
         await test("Native Fix receipt tampering refuses cancellation and native prompt completion is not replayed", async () =>
         {
             var directory = Path.Combine(Environment.CurrentDirectory, ".native-fix-fixture-" + Guid.NewGuid().ToString("N"));

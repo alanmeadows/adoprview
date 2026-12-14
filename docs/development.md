@@ -89,6 +89,11 @@ dotnet run --project tests\AdoPrView.Tests -c Release
 Remove-Item Env:\ADOPRVIEW_TEST_FILTER
 ```
 
+Late-Stop regressions use synthetic owned native exit receipts to verify that
+finished outcomes, diagnostics and retained work survive repeated Stop requests
+and reopening without new cancellation markers. The cancellation checks also
+cover active native jobs and WSL runs with pending history or cleanup.
+
 The separate supervisor runs from an immutable versioned deployment outside the
 installer's app directory: `CopilotRuns\supervisors\<content-hash>`.
 `AdoPrView.FixSupervisor` is a separate self-contained host; release packaging
