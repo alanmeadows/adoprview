@@ -218,8 +218,10 @@ public sealed partial class PrService
 
     void RecordMergeFailure(PrView pr, Exception ex)
     {
+        ApplyMergeCheckState(pr);
         var check = CheckFor(pr);
-        check.NextAttempt = _time.GetUtcNow().AddSeconds(Math.Max(30, _store.Current.RefreshSeconds));
+        var retryAt = _time.GetUtcNow().AddSeconds(Math.Max(30, _store.Current.RefreshSeconds));
+        if (check.BeforeRequest is null || retryAt > check.NextAttempt) check.NextAttempt = retryAt;
         check.Error = $"Merge re-check failed: {ex.Message}.";
     }
 

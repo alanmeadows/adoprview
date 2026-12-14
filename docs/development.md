@@ -198,8 +198,13 @@ is used, with all URL launches and PR actions intercepted; no live PR is changed
 It also renders hostile synthetic PR description/comment markdown through the
 vendored marked and DOMPurify and checks no script runs or native-bridge call is made.
 Native fake-HTTP/fake-clock checks cover periodic/forced restarts, target-change
-sweeps, retries, in-flight deduplication and fresh result handling. The install
-guide check parses every PowerShell block in INSTALL.md and runs its settings
+sweeps, retries, in-flight deduplication and fresh result handling. Failed manual
+preflight reads retain any later retry deadline while an accepted request awaits
+evaluation evidence, and expose the error until a subsequent request succeeds.
+Failures after completed evaluations still use the ordinary short backoff.
+Manual build observations are applied before selecting failure backoff even if
+the subsequent preflight read fails.
+The install guide check parses every PowerShell block in INSTALL.md and runs its settings
 merge against a disposable folder.
 
 The native and Edge merge-order tests share `tests\AdoPrView.Tests\Fixtures\merge-order-snapshot.json`.

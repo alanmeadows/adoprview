@@ -567,6 +567,92 @@ static class MergeChecksTests
             Check(f.Patches.Count == 2 && f.View(p).MergeRecheckError is null && f.View(p).MergeRecheckPending, "Refresh did not retry/clear error");
         });
 
+        await test("failed manual preflight preserves the accepted merge recheck cooldown and visible error", async () =>
+        {
+            using var f = new Fixture();
+            var p = f.Add(); p.Preview = Fixture.New; f.ReturnQueued = false;
+            await f.Service.RefreshAsync();
+            var requestedAt = f.View(p).MergeRecheckRequestedAt;
+            var retryAt = f.View(p).MergeRecheckRetryAt;
+            f.Clock.Advance(TimeSpan.FromMinutes(1));
+            f.BeforePrRead = (pr, read) => { if (pr == p && read == 5) f.FailPrs.Add(pr.Key); };
+            try
+            {
+                await f.Service.RestartMergeAsync(p.Key);
+                throw new Exception("Manual preflight failure was swallowed");
+            }
+            catch (InvalidOperationException ex) { Check(ex.Message.Contains("403"), "Manual preflight error lost its cause"); }
+            Check(f.Patches.Count == 1 && f.View(p).MergeRecheckError!.Contains("403") &&
+                f.View(p).Gates["merge"].Detail!.Contains("403"), "Failed preflight erased or hid the genuine error");
+            f.FailPrs.Clear();
+            await f.Service.RefreshOneAsync(p.Key);
+            Check(f.View(p).MergeRecheckRequestedAt == requestedAt && f.View(p).MergeRecheckRetryAt == retryAt &&
+                f.View(p).MergeRecheckAwaitingEvidence && f.View(p).MergeRecheckError!.Contains("403"),
+                "Read recovery shortened the accepted cooldown or erased request/error evidence");
+            f.Clock.Advance(TimeSpan.FromMinutes(3));
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 1 && f.View(p).MergeRecheckError!.Contains("403"),
+                "Automatic retry bypassed the accepted cooldown or hid the error");
+            f.Clock.Advance(TimeSpan.FromMinutes(6));
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 2 && f.View(p).MergeRecheckRequestedAt == f.Clock.GetUtcNow() &&
+                f.View(p).MergeRecheckError is null, "Automatic retry did not resume at the accepted deadline and clear the error");
+        });
+
+        await test("failed manual preflight applies completion observed by its build before choosing retry backoff", async () =>
+        {
+            using var f = new Fixture();
+            var p = f.Add(); p.Preview = Fixture.New; f.ReturnQueued = false;
+            await f.Service.RefreshAsync();
+            var requestedAt = f.View(p).MergeRecheckRequestedAt;
+            f.Clock.Advance(TimeSpan.FromMinutes(1));
+            f.Complete(p);
+            p.Source = Fixture.New;
+            f.BeforePrRead = (pr, read) => { if (pr == p && read == 5) f.FailPrs.Add(pr.Key); };
+            try
+            {
+                await f.Service.RestartMergeAsync(p.Key);
+                throw new Exception("Manual preflight failure was swallowed");
+            }
+            catch (InvalidOperationException ex) { Check(ex.Message.Contains("403"), "Manual preflight error lost its cause"); }
+            var view = f.View(p);
+            Check(f.Patches.Count == 1 && !view.MergeRecheckAwaitingEvidence &&
+                view.MergeRecheckRequestedAt == requestedAt && view.MergeRecheckError!.Contains("403") &&
+                view.MergeRecheckRetryAt == f.Clock.GetUtcNow().AddSeconds(120),
+                "Fresh build completion was applied after choosing the failure deadline");
+            f.FailPrs.Clear();
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 1 && f.View(p).MergeRecheckError!.Contains("403"),
+                "Failure backoff was bypassed or its error hidden");
+            f.Clock.Advance(TimeSpan.FromSeconds(120));
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 2 && f.View(p).MergeRecheckError is null,
+                "New revisions inherited the completed request's longer cooldown");
+        });
+
+        await test("failed restart for new revisions uses short backoff after an accepted merge evaluation completes", async () =>
+        {
+            using var f = new Fixture();
+            var p = f.Add(); p.Preview = Fixture.New; f.ReturnQueued = false;
+            await f.Service.RefreshAsync();
+            f.Clock.Advance(TimeSpan.FromMinutes(1));
+            f.Complete(p);
+            await f.Service.RefreshOneAsync(p.Key);
+            Check(!f.View(p).MergeRecheckAwaitingEvidence, "Completed evaluation still awaits evidence");
+            f.Clock.Advance(TimeSpan.FromMinutes(1));
+            p.Source = Fixture.New;
+            f.PatchFailure = HttpStatusCode.Forbidden;
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 2 && f.View(p).MergeRecheckError!.Contains("403") &&
+                f.View(p).MergeRecheckRetryAt == f.Clock.GetUtcNow().AddSeconds(120),
+                "A completed older request delayed failure recovery for new revisions");
+            f.PatchFailure = null;
+            f.Clock.Advance(TimeSpan.FromSeconds(120));
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 3 && f.View(p).MergeRecheckError is null,
+                "New revisions did not retry after the ordinary failure backoff");
+        });
+
         await test("failed force sweep retries even when preview was clean; another successful row is not repeated", async () =>
         {
             using var f = new Fixture();
