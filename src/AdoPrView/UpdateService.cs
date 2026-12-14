@@ -24,6 +24,9 @@ public sealed partial class UpdateService
     readonly string _appDir;
     readonly Func<string?> _installLocation;
     readonly object _gate = new();
+    Task<UpdateState>? _check;
+    CancellationToken _checkToken;
+    long _checkGeneration;
     Installer? _installer;
     FileStream? _lock;
     string? _staged;
@@ -49,10 +52,23 @@ public sealed partial class UpdateService
     [GeneratedRegex("^sha256:([0-9a-fA-F]{64})$")]
     private static partial Regex DigestPattern();
 
-    public async Task<UpdateState> CheckAsync(CancellationToken ct)
+    public Task<UpdateState> CheckAsync(CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return Task.FromCanceled<UpdateState>(ct);
+        lock (_gate)
+        {
+            if (_check is { IsCompleted: false } && _checkToken == ct) return _check;
+            _checkToken = ct;
+            return _check = CheckCoreAsync(ct, ++_checkGeneration);
+        }
+    }
+
+    async Task<UpdateState> CheckCoreAsync(CancellationToken ct, long generation)
     {
         var now = DateTimeOffset.UtcNow;
         string? latest = null, releaseUrl = null;
+        Installer? installer = null;
+        UpdateState state;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -69,16 +85,21 @@ public sealed partial class UpdateService
             var version = new Version(int.Parse(match.Groups[1].Value), int.Parse(match.Groups[2].Value), int.Parse(match.Groups[3].Value));
             latest = version.ToString(3);
             releaseUrl = (string?)release["html_url"];
-            _installer = null;
-            if (version <= _current) return Current = new(_current.ToString(3), latest, false, false, releaseUrl, now, null);
-            _installer = FindInstaller(release, tag);
-            return Current = new(_current.ToString(3), latest, true, IsInstalledCopy(), releaseUrl, now, null);
+            if (version > _current) installer = FindInstaller(release, tag);
+            state = new(_current.ToString(3), latest, installer is not null, installer is not null && IsInstalledCopy(), releaseUrl, now, null);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            _installer = null;
+            installer = null;
             var error = ex is OperationCanceledException ? "Timed out checking for updates." : "Update check failed: " + ex.Message;
-            return Current = new(_current.ToString(3), latest, false, false, releaseUrl, now, error);
+            state = new(_current.ToString(3), latest, false, false, releaseUrl, now, error);
+        }
+        lock (_gate)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (generation != _checkGeneration) return Current;
+            _installer = installer;
+            return Current = state;
         }
     }
 
@@ -113,9 +134,13 @@ public sealed partial class UpdateService
 
     public async Task<string> DownloadAsync(CancellationToken ct)
     {
-        var installer = _installer;
-        if (!Current.Available || !Current.CanInstall || installer is null)
-            throw new InvalidOperationException("No installable update is available.");
+        Installer installer;
+        lock (_gate)
+        {
+            if (!Current.Available || !Current.CanInstall || _installer is null)
+                throw new InvalidOperationException("No installable update is available.");
+            installer = _installer;
+        }
         if (!IsInstalledCopy())
             throw new InvalidOperationException("This copy is no longer the installed app; upgrade it manually from the release page.");
         lock (_gate)

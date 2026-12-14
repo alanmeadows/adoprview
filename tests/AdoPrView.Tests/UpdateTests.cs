@@ -51,6 +51,68 @@ static class UpdateTests
                 Check(state is { Available: true, CanInstall: false, Error: null }, "Unregistered copy was offered one-click install");
             }
         }));
+        static HttpResponseMessage ReleaseResponse(string tag) => new(HttpStatusCode.OK) { Content = new StringContent(Release(tag)) };
+
+        static (UpdateService Service, FakeHandler Handler, TaskCompletionSource<HttpResponseMessage> First) HoldFirstCheck(string? root = null)
+        {
+            var first = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var requests = 0;
+            var handler = new FakeHandler(request =>
+            {
+                if (request.RequestUri!.Host == "api.github.com")
+                    return ++requests == 1 ? first.Task : Task.FromResult(ReleaseResponse("v0.3.0"));
+                Check(request.RequestUri.AbsolutePath.EndsWith("/AdoPrView-v0.3.0-win-x64-setup.exe"), "Stale installer was downloaded");
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Payload) });
+            });
+            return (new UpdateService(handler, new Version(0, 1, 3), updatesRoot: root, installLocation: () => AppContext.BaseDirectory), handler, first);
+        }
+
+        await test("update check shares an in-flight request but refreshes after completion", async () =>
+        {
+            var (service, handler, first) = HoldFirstCheck();
+            using var lifetime = new CancellationTokenSource();
+            var automatic = service.CheckAsync(lifetime.Token);
+            var manual = service.CheckAsync(lifetime.Token);
+            Check(handler.Calls == 1 && !manual.IsCompleted, "Manual check did not join the pending request");
+            first.SetResult(ReleaseResponse("v0.2.0"));
+            var state = await automatic;
+            Check(state is { Latest: "0.2.0", CanInstall: true } && ReferenceEquals(state, await manual) &&
+                ReferenceEquals(state, service.Current), "Overlapping checks did not share the published result");
+            var next = await service.CheckAsync(lifetime.Token);
+            Check(handler.Calls == 2 && next.Latest == "0.3.0" && service.Current == next, "Completed check was reused");
+        });
+        await test("update check cancellation reaches both callers even when HTTP ignores cancellation", async () =>
+        {
+            var (service, handler, first) = HoldFirstCheck();
+            using var lifetime = new CancellationTokenSource();
+            var initial = service.Current;
+            var automatic = service.CheckAsync(lifetime.Token);
+            var manual = service.CheckAsync(lifetime.Token);
+            lifetime.Cancel();
+            first.SetResult(ReleaseResponse("v0.2.0"));
+            foreach (var check in new[] { automatic, manual })
+            {
+                try { await check; Check(false, "Canceled check returned a state"); }
+                catch (OperationCanceledException) { }
+            }
+            Check(handler.Calls == 1 && service.Current == initial, "Canceled request published state");
+            Check((await service.CheckAsync(default)).Latest == "0.3.0", "Replacement lifetime could not check again");
+        });
+        await test("update check from a replaced lifetime cannot publish a late response", () => InDir(async dir =>
+        {
+            var (service, handler, first) = HoldFirstCheck(dir);
+            using var old = new CancellationTokenSource();
+            var pending = service.CheckAsync(old.Token);
+            var replacement = service.CheckAsync(default);
+            Check(handler.Calls == 2, "Replacement lifetime joined the previous request");
+            var current = await replacement;
+            first.SetResult(ReleaseResponse("v0.1.3"));
+            Check(await pending == current && current is { Latest: "0.3.0", CanInstall: true } && service.Current == current,
+                "Late response displaced the replacement check");
+            var path = await service.DownloadAsync(default);
+            Check(Path.GetFileName(path) == "AdoPrView-v0.3.0-win-x64-setup.exe", "Late response displaced the replacement installer");
+            service.Abandon(path);
+        }));
         await test("update check ignores equal and older releases", () => InDir(async dir =>
         {
             foreach (var tag in new[] { "v0.1.3", "v0.1.2", "v0.0.9" })
