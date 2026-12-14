@@ -458,16 +458,26 @@ public sealed class MainWindow : Window, IApprovalUi
         return new { closing = true };
     }
 
-    async Task UpdateLoopAsync(CancellationToken ct)
+    Task UpdateLoopAsync(CancellationToken ct) =>
+        RunUpdateLoopAsync(_updates.CheckAsync, PublishUpdateAsync,
+            ex => _diagnostics.Record("update-delivery-failed", exception: ex), Task.Delay, ct);
+
+    internal static readonly TimeSpan UpdateCheckInterval = TimeSpan.FromHours(1);
+    internal static readonly TimeSpan UpdateCheckRetry = TimeSpan.FromMinutes(30);
+
+    internal static TimeSpan NextUpdateCheckDelay(UpdateState state) => state.Error is null ? UpdateCheckInterval : UpdateCheckRetry;
+
+    internal static async Task RunUpdateLoopAsync(Func<CancellationToken, Task<UpdateState>> check, Func<UpdateState, Task> publish,
+        Action<Exception> deliveryFailed, Func<TimeSpan, CancellationToken, Task> delay, CancellationToken ct)
     {
         try
         {
             while (true)
             {
-                var state = await _updates.CheckAsync(ct);
-                try { await PublishUpdateAsync(state); }
-                catch (Exception ex) { _diagnostics.Record("update-delivery-failed", exception: ex); }
-                await Task.Delay(TimeSpan.FromHours(12), ct);
+                var state = await check(ct);
+                try { await publish(state); }
+                catch (Exception ex) { deliveryFailed(ex); }
+                await delay(NextUpdateCheckDelay(state), ct);
             }
         }
         catch (OperationCanceledException) { }
@@ -477,13 +487,23 @@ public sealed class MainWindow : Window, IApprovalUi
     {
         if (state.Error is not null) _diagnostics.Record("update-check-failed", state.Error);
         if (_bridge is not null) await _bridge.PushUpdateAsync(state);
-        if (!state.Available || state.Latest == _announcedUpdate) return;
-        _announcedUpdate = state.Latest;
+        if (!state.Available) return;
         await Dispatcher.InvokeAsync(() =>
         {
-            if (!_shutdownComplete && _store.Current.Notifications && _tray.Visible && (!IsVisible || WindowState == WindowState.Minimized))
-                _tray.ShowBalloonTip(6000, $"ADO PR View v{state.Latest} is available", "Open ADO PR View to upgrade.", System.Windows.Forms.ToolTipIcon.Info);
+            if (_shutdownComplete) return;
+            TryAnnounceUpdate(state, ref _announcedUpdate, _store.Current.Notifications, _tray.Visible, IsActive,
+                latest => _tray.ShowBalloonTip(6000, $"ADO PR View v{latest} is available", "Open ADO PR View to upgrade.", System.Windows.Forms.ToolTipIcon.Info));
         });
+    }
+
+    // Like PR notices, the desktop notice is for when the window is not in use; a version is
+    // recorded only once its notice is shown so an ineligible check does not suppress later ones.
+    internal static bool TryAnnounceUpdate(UpdateState state, ref string? announced, bool notifications, bool trayVisible, bool windowActive, Action<string> show)
+    {
+        if (!state.Available || state.Latest is not { } latest || latest == announced || !notifications || !trayVisible || windowActive) return false;
+        show(latest);
+        announced = latest;
+        return true;
     }
 
     async Task RecoverCopilotAsync()

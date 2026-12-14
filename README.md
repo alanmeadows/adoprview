@@ -23,8 +23,10 @@ Screenshots use the default Light Mode with synthetic PR data.
   dashboard before installing, upgrading or uninstalling; setup refuses to run
   while one is open and never touches your settings and data in
   `%LOCALAPPDATA%\AdoPrView`.
-- **Updates:** the app checks GitHub releases at startup and every 12 hours
-  and shows a notice when a newer version is published; **Settings > Updates**
+- **Updates:** the app checks GitHub releases at startup and then hourly
+  (30 minutes after a failed check) and shows a notice when a newer version is
+  published. With **Tray notifications** on, a desktop notice also appears once
+  per version when the window is not in use. **Settings > Updates**
   also has **Check for updates**. **Upgrade** closes the app, runs the
   verified release installer and reopens it; running Copilot tasks keep going
   and reconnect, and your settings in `%LOCALAPPDATA%\AdoPrView` are preserved.
