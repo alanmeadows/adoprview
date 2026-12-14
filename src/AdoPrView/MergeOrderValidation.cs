@@ -88,21 +88,13 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
                 {
                     // Discover files Go would include with cgo, without compiling anything or altering the vet environment.
                     var cgo = await _go.ListCgoPackagesAsync(trial, dir, token);
-                    if (cgo.ExitCode != 0 || cgo.Overflow)
-                    {
-                        var cgoFailure = Failure(cgo);
-                        if (cgoFailure.Status != "checkFailed") return cgoFailure;
-                        result = cgoFailure;
-                        continue;
-                    }
+                    if (cgo.ExitCode != 0 || cgo.Overflow) return Failure(cgo);
                     if (cgo.Text.Length != 0)
                         return Unavailable($"Installed Go has cgo disabled on {_go.Label}, but packages need cgo. Install the C compiler expected by Go on that host's PATH.");
                 }
                 var vet = await _go.RunAsync(trial, ["-C", dir, "vet", "./..."], token);
                 if (vet.ExitCode == 0 && !vet.Overflow) continue;
-                var failure = Failure(vet);
-                if (failure.Status != "checkFailed") return failure;
-                result = failure;
+                return Failure(vet);
             }
             return result;
         }
