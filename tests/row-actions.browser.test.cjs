@@ -443,6 +443,78 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       }
     });
 
+    await t.test('Needs Human merge order invalidates stacked source reads without confusing forks or cached evidence', async () => {
+      const envelope = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
+      const member = envelope.data.prs[0], sibling = envelope.data.prs[1];
+      sibling.targetRef = 'refs/heads/' + member.sourceBranch;
+      sibling.targetBranch = member.sourceBranch;
+      sibling.currentTargetCommit = 'd'.repeat(40);
+      sibling.currentTargetRead = 4;
+      await reset();
+      try {
+        await evaluate(`{
+          window.stackedSettings=S.settings;
+          window.stackedRpc=window.MockHost.rpc;
+          window.MockHost.rpc=(method,p)=>{
+            if(method==='analyzeMergeOrder'){
+              window.stackedRequest=p;
+              return new Promise(resolve=>{window.stackedReply=()=>resolve({
+                runId:p.runId,status:'complete',planner:'fallback',base:'a'.repeat(40),
+                order:p.keys,rows:p.keys.map(key=>({key,detail:'Synthetic validation'}))});});
+            }
+            if(method==='cancelMergeOrder'){window.stackedCancelled=p.runId;return Promise.resolve({cancelled:true});}
+            return window.stackedRpc(method,p);
+          };
+          onHostMessage({event:'settings',data:{...S.settings,mergeOrderAllowValidation:true,
+            fixBackend:'windows-native',hidden:[],ignoreDrafts:false}});
+          onHostMessage(${JSON.stringify(envelope)});
+        }`);
+        await clickControl('[data-lane="needsHuman"]');
+        const publish = async data => {
+          await evaluate(`onHostMessage({event:'snapshot',data:${JSON.stringify(data)}})`);
+          await frame();
+        };
+        const rankCount = () => evaluate(`document.querySelectorAll('[data-merge-rank]').length`);
+        const reply = async () => { await evaluate('window.stackedReply()'); await frame(); };
+        for (const inFlight of [false, true]) {
+          for (const scenario of ['newer', 'reread-cached-head', 'same-head', 'cached', 'older', 'failed-read', 'wrong-ref', 'wrong-repo', 'wrong-project', 'fork']) {
+            const initial = structuredClone(envelope.data);
+            initial.prs[0].isFork = scenario === 'fork';
+            await evaluate('clearMergeOrder()');
+            await publish(initial);
+            await clickControl('#mergeOrderToggle');
+            assert.deepEqual(await evaluate('window.stackedRequest.keys'), [member.key]);
+            if (!inFlight) {
+              await reply();
+              assert.equal(await rankCount(), 1);
+            }
+            const latest = structuredClone(initial);
+            const read = latest.prs[1];
+            read.currentTargetRead = scenario === 'cached' ? 4 : scenario === 'older' ? 3 : 5;
+            read.currentTargetCommit = scenario === 'same-head' ? member.currentSourceCommit.toUpperCase() : 'e'.repeat(40);
+            if (scenario === 'reread-cached-head') read.currentTargetCommit = sibling.currentTargetCommit;
+            if (scenario === 'failed-read') { read.currentTargetRead = null; read.currentTargetCommit = null; }
+            if (scenario === 'wrong-ref') read.targetRef = 'refs/heads/another-change';
+            if (scenario === 'wrong-repo') read.repoId = '00000000-0000-0000-0000-000000000099';
+            if (scenario === 'wrong-project') read.projectId = '00000000-0000-0000-0000-000000000099';
+            await publish(latest);
+            const moved = scenario === 'newer' || scenario === 'reread-cached-head';
+            assert.equal(await evaluate('window.stackedCancelled===window.stackedRequest.runId'), moved && inFlight,
+              `${scenario}, inFlight=${inFlight}: only a newer read of the same source ref cancels`);
+            // A cached snapshot after the observation must not resurrect ranks or admit a late reply.
+            if (moved) await publish(initial);
+            if (inFlight) await reply();
+            assert.equal(await rankCount(), moved ? 0 : 1, `${scenario}, inFlight=${inFlight}`);
+            if (moved) assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`),
+              /source branch moved to a different commit/);
+          }
+        }
+      } finally {
+        await evaluate(`window.MockHost.rpc=window.stackedRpc;clearMergeOrder();MO.open=false;S.settings=window.stackedSettings;`);
+        await reset();
+      }
+    });
+
     await t.test('Needs Human merge order scopes, ranks, clears, and ignores late results', async () => {
       await reset();
       const rows = mergeRows;
