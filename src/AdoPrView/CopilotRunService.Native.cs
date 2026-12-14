@@ -197,8 +197,6 @@ public sealed partial class CopilotRunService
         NativeFixDeployment.Deployment deployment;
         try { deployment = NativeFixDeployment.Ensure(NativeSupervisorAppDirectoryForTests ?? AppContext.BaseDirectory, store!.DirectoryPath); }
         catch (NativeFixDeployment.DeploymentException ex) { throw new RunSetupException(ex.Message); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException)
-        { throw new RunSetupException("Separate native supervisor deployment failed before worktree creation. Check the complete FixSupervisor payload, free space and the owned state-directory access; existing deployments/runs were not modified."); }
         var runDirectory = Path.Combine(store!.DirectoryPath, "native", e.State.RunId);
         NativeFixSupervisor.SafePath(runDirectory);
         if (System.IO.Directory.Exists(runDirectory)) throw new RunSetupException("The new native run directory already exists; nothing was reused.");
@@ -275,14 +273,17 @@ public sealed partial class CopilotRunService
     async Task ExecuteNativeAsync(Entry e)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(e.Cancellation.Token, e.DetachCancellation.Token);
+        var phase = "preparation";
         try
         {
             var spec = await PrepareNativeAsync(e, lifetime.Token).ConfigureAwait(false);
+            phase = "prepare-prompt";
             var prompt = AppendAdditionalInstructions(e.State.Request.Prompt +
                 NativePublishInstructions(e.State.Request, spec), e.State.Request.AdditionalInstructions);
             ValidatePrompt(prompt);
             await File.WriteAllTextAsync(NativeFixSupervisor.FilePath(spec, "prompt"), prompt, new UTF8Encoding(false), lifetime.Token).ConfigureAwait(false);
             lifetime.Token.ThrowIfCancellationRequested();
+            phase = "supervisor-dispatch";
             e.LaunchIntent = true;
             Append(e, "Windows Fix registers one on-demand per-user Task Scheduler task using your current interactive token, without a password or administrator/service setup. Its immutable supervisor owns exact Stop and removes the task registration when it exits. No uncertain dispatch is retried.\n", false);
             Update(e, s => s with { MayBeRunning = true, LogPath = NativeFixSupervisor.FilePath(spec, "stdout.log") });
@@ -292,6 +293,7 @@ public sealed partial class CopilotRunService
                 else NativeFixSupervisor.Launch(spec);
             }
             catch (NativeFixSupervisor.LaunchException) { e.TaskConfirmedStopped = true; throw; }
+            phase = "supervision";
             Update(e, s => s with { Status = "running", WorktreeStatus = "in-use" });
             await FollowNativeAsync(e, lifetime.Token).ConfigureAwait(false);
         }
@@ -306,8 +308,8 @@ public sealed partial class CopilotRunService
         {
             NativeFinish(e, e.LaunchIntent && !e.TaskConfirmedStopped ? "needs-attention" : "failed", null,
                 ex is RunSetupException or NativeFixSupervisor.OwnershipException or NativeFixSupervisor.LaunchException or NativeFixTaskBroker.DispatchException ? ex.Message : ex is Win32Exception w
-                    ? $"Native Windows preparation/supervision failed (Windows error {w.NativeErrorCode}); supervisor CreateProcess failure was not confirmed. Check the retained run and prerequisites; no WSL fallback was attempted."
-                    : "Native Windows Fix preparation/supervision failed. Inspect the native prerequisites and retained run; no successful fix is claimed.");
+                    ? $"Native Windows preparation/supervision failed during {phase} ({AppDiagnostics.SafeExceptionSummary(w)}); supervisor CreateProcess failure was not confirmed. Check the retained run and prerequisites; no WSL fallback was attempted."
+                    : $"Native Windows Fix preparation/supervision failed during {phase} ({AppDiagnostics.SafeExceptionSummary(ex)}). Inspect the native prerequisites and retained run; no successful fix is claimed.");
         }
         finally
         {

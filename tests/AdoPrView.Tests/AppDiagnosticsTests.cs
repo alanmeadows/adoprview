@@ -24,6 +24,25 @@ static class AppDiagnosticsTests
 
     public static async Task Run(Func<string, Func<Task>, Task> test)
     {
+        await test("Diagnostics safe failure summaries explain known Windows codes without private exception data", () =>
+        {
+            foreach (var (code, meaning) in new[] { (2, "not found"), (5, "Access denied"), (32, "in use or locked"),
+                (33, "in use or locked"), (183, "already exists"), (112, "disk is full"), (206, "too long") })
+            {
+                var exception = new System.ComponentModel.Win32Exception(code, "SECRET-PAT private-path https://private/pr/123");
+                exception.Data["SECRET-DATA"] = "PRIVATE-CODE";
+                var summary = AppDiagnostics.SafeExceptionSummary(exception);
+                Check(summary.Contains("Win32Exception") && summary.Contains("HRESULT 0x") &&
+                    summary.Contains($"Windows error {code}") && summary.Contains(meaning) &&
+                    !summary.Contains("SECRET") && !summary.Contains("private") && !summary.Contains("https://"),
+                    "Known Windows failure code was missing, misleading or leaked private data");
+            }
+            var unknown = AppDiagnostics.SafeExceptionSummary(new InvalidOperationException("SECRET", new IOException("PRIVATE")));
+            Check(unknown == "InvalidOperationException, HRESULT 0x80131509",
+                "Unknown exception summary exposed messages/inner data or invented Windows advice");
+            return Task.CompletedTask;
+        });
+
         await test("Diagnostics flush lifecycle identity and safe exception structure without sensitive messages", () => WithRoot(root =>
         {
             using var log = new AppDiagnostics(root, ex => throw new Exception("Unexpected logging failure", ex));
