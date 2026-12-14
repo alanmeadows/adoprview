@@ -86,13 +86,13 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
     internal static void DeleteOwnedDirectory(string path)
     {
         if (!Directory.Exists(path)) return;
-        foreach (var file in Directory.EnumerateFiles(path, "*", new EnumerationOptions
+        foreach (var entry in Directory.EnumerateFileSystemEntries(path, "*", new EnumerationOptions
         {
             RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint,
         }))
         {
-            var attributes = File.GetAttributes(file);
-            if ((attributes & FileAttributes.ReadOnly) != 0) File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
+            var attributes = File.GetAttributes(entry);
+            if ((attributes & FileAttributes.ReadOnly) != 0) File.SetAttributes(entry, attributes & ~FileAttributes.ReadOnly);
         }
         Directory.Delete(path, recursive: true);
     }

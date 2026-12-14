@@ -132,6 +132,30 @@ internal static class MergeOrderTests
                     "Cleanup failure did not identify the retained workspace or stop further trials.");
             }
         });
+        await test("merge order cleanup removes read-only nested directories and files", async () =>
+        {
+            var root = Directory.CreateTempSubdirectory("adoprview-merge-order-readonly-").FullName;
+            try
+            {
+                var cached = Directory.CreateDirectory(Path.Combine(root, "module-cache", "synthetic.example", "dep@v0.0.0")).FullName;
+                var empty = Directory.CreateDirectory(Path.Combine(cached, "empty")).FullName;
+                var file = Path.Combine(cached, "go.mod");
+                File.WriteAllText(file, "module synthetic.example/dep\n");
+                foreach (var path in new[] { file, empty, cached, Path.GetDirectoryName(cached)! })
+                    File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+                await MergeOrderGit.DeleteOwnedDirectoryAsync(root);
+                Check(!Directory.Exists(root), "Read-only module-cache entries prevented confirmed cleanup");
+            }
+            finally
+            {
+                if (Directory.Exists(root))
+                {
+                    foreach (var entry in Directory.EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories))
+                        File.SetAttributes(entry, File.GetAttributes(entry) & ~FileAttributes.ReadOnly);
+                    Directory.Delete(root, recursive: true);
+                }
+            }
+        });
         await test("merge order simulates cumulative Git parents and conflicts without changing the fixture checkout", RealGitAsync);
         await test("merge order excludes only unrelated submodules and leaves pin changes unranked", SubmodulesAsync);
         await test("merge order selects only the configured Go host and reports missing native tools", async () =>
