@@ -729,6 +729,52 @@ static class MergeChecksTests
             Check(f.Patches.Count == 3, "A new target revision did not get a fresh retry budget");
         });
 
+        foreach (var manualRejected in new[] { false, true })
+            await test($"manual merge re-check with unknown heads preserves exhausted automatic budget, rejected={manualRejected}", async () =>
+            {
+                using var f = new Fixture();
+                var p = f.Add(); p.Preview = Fixture.New; f.ReturnQueued = false;
+                await f.Service.RefreshAsync();
+                f.Clock.Advance(TimeSpan.FromMinutes(10));
+                await f.Service.RefreshAsync();
+                Check(f.Patches.Count == 2 && f.View(p).MergeRecheckLimitReached, "Automatic budget was not exhausted");
+
+                f.Clock.Advance(TimeSpan.FromMinutes(10));
+                f.HeadFailure = HttpStatusCode.Forbidden;
+                if (manualRejected) f.PatchFailure = HttpStatusCode.Forbidden;
+                try
+                {
+                    var result = await f.Service.RestartMergeAsync(p.Key);
+                    Check(!manualRejected && result.Requested, "Manual request was not accepted");
+                }
+                catch (InvalidOperationException ex) when (manualRejected)
+                {
+                    Check(ex.Message.Contains("403"), "Manual request failed for another reason");
+                }
+                Check(f.Patches.Count == 3 && f.View(p).MergeCheckError?.Contains("Cannot verify merge target") == true,
+                    "Manual request did not exercise an unverified target");
+
+                f.HeadFailure = null; f.PatchFailure = null;
+                await f.Service.RefreshOneAsync(p.Key);
+                Check(f.View(p).MergeRecheckLimitReached, "Recovering the same heads erased the exhausted budget");
+                for (var i = 0; i < 2; i++)
+                {
+                    f.Clock.Advance(TimeSpan.FromMinutes(10));
+                    await f.Service.RefreshAsync();
+                    Check(f.Patches.Count == 3, "Unknown manual heads replenished automatic attempts for unchanged revisions");
+                }
+
+                p.Source = Fixture.New;
+                await f.Service.RefreshAsync();
+                Check(f.Patches.Count == 4 && !f.View(p).MergeRecheckLimitReached, "A verified new source did not receive a fresh budget");
+                f.Clock.Advance(TimeSpan.FromMinutes(10));
+                await f.Service.RefreshAsync();
+                Check(f.Patches.Count == 5 && f.View(p).MergeRecheckLimitReached, "New revisions did not retain the two-attempt bound");
+                f.Clock.Advance(TimeSpan.FromMinutes(10));
+                await f.Service.RefreshAsync();
+                Check(f.Patches.Count == 5, "New revision budget was exceeded");
+            });
+
         await test("target read failure cannot erase the baseline or hide later external target movement", async () =>
         {
             using var f = new Fixture();

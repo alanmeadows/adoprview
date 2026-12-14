@@ -372,6 +372,8 @@ The app preserves the existing `PATCH mergeOptions` request. **Accepted** means
 ADO accepted that request; only an ADO read can show **Queued** or a changed
 evaluation. If the read is unchanged, the previous preview stays visible.
 Automatic re-checks make at most two attempts for the same source/target pair.
+Manual re-checks with unverified branch heads do not reset that automatic budget;
+only a verified different source/target pair starts a new budget.
 An accepted but unchanged result waits the configured merge retry interval
 (10 minutes by default); a failed write waits at least one refresh interval.
 Errors and request timestamps appear in the Merge card.

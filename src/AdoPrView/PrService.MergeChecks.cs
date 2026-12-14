@@ -274,7 +274,7 @@ public sealed partial class PrService
                 MarkWatched([pr]);
                 if (!Monitored(pr) || automatic && (!pr.IsMine && !pr.IsWatched)) return false;
                 var pins = CurrentPins(pr);
-                if (check.AttemptedPins != pins) { check.AttemptedPins = pins; check.Attempts = 0; }
+                if (pins is not null && check.AttemptedPins != pins) { check.AttemptedPins = pins; check.Attempts = 0; }
                 check.Attempts++;
                 check.AttemptedObservation = ObserveMerge(pr);
                 if (automatic) check.ForceHandled = _mergeForce;
