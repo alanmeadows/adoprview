@@ -78,14 +78,14 @@ internal static class MergeOrderTests
                 new("p2", "b", "B", "root", "squash", true), new("p3", "c", "C", "root", "noFastForward", false)];
             var rows = new Dictionary<string, MergeOrderRow>();
             var result = await MergeOrderService.PlanAndTrialAsync("root", candidates, rows, git, validation,
-                (_, _, _) => Task.FromResult("""{"order":["p1","p1","p3"]}"""), (_, _) => { }, _ => { }, CancellationToken.None);
+                (_, _, _) => Task.FromResult("""{"order":["p1","p1","p3"]}"""), (_, _, _) => { }, _ => { }, CancellationToken.None);
             Check(result.Planner == "fallback" && result.Order.SequenceEqual(["b", "a"]), "Wrong fallback prefix");
             Check(calls.SequenceEqual(["root/A", "root/B", "rootB/A", "rootBA/C"]) && rows["c"].Status == "conflict",
                 "A failed compile wrongly advanced the tip or was not retried");
             rows.Clear();
             result = await MergeOrderService.PlanAndTrialAsync("root", candidates, rows, git,
                 new TrialValidator(commit => commit == "rootB" ? new("passed", "fixture pass") : new("unavailable", "deps missing")),
-                (_, _, _) => Task.FromResult("""{"order":["p2","p1","p3"]}"""), (_, _) => { }, _ => { }, CancellationToken.None);
+                (_, _, _) => Task.FromResult("""{"order":["p2","p1","p3"]}"""), (_, _, _) => { }, _ => { }, CancellationToken.None);
             Check(result.Planner == "copilot" && result.GitOnlyReason == "deps missing" && result.Order.SequenceEqual(["b", "a"]) &&
                 rows["b"].Status == "passed" && rows["a"].Status == "gitOnly" && rows["c"].Status == "conflict",
                 "Git-only fallback lost the Go-passed prefix or ranked a conflict");
@@ -112,7 +112,7 @@ internal static class MergeOrderTests
                 var reason = $"{stage} {status}";
                 var result = await MergeOrderService.PlanAndTrialAsync("root", candidates, rows, git,
                     new TrialValidator(_ => throw new InvalidOperationException("Go was called after fallback")),
-                    (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3","p4"]}"""), (_, _) => { }, _ => { }, default,
+                    (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3","p4"]}"""), (_, _, _) => { }, _ => { }, default,
                     new(status, reason), notifications.Add);
                 Check(result.GitOnlyReason == reason && result.Order.SequenceEqual(["a", "b"]) &&
                     calls.Contains("rootA/B") && notifications.SequenceEqual([reason]),
@@ -127,7 +127,7 @@ internal static class MergeOrderTests
                 await MergeOrderService.PlanAndTrialAsync("root", candidates, [], new TrialGit((_, _) =>
                     { touched = true; return new("bad", "merged"); }),
                     new TrialValidator(_ => throw new InvalidOperationException("Go was called")),
-                    (_, _, _) => { touched = true; return Task.FromResult(""); }, (_, _) => { }, _ => { }, default,
+                    (_, _, _) => { touched = true; return Task.FromResult(""); }, (_, _, _) => { }, _ => { }, default,
                     new("checkFailed", "real baseline failure"));
                 throw new InvalidOperationException("Baseline failure was ignored");
             }
@@ -162,13 +162,47 @@ internal static class MergeOrderTests
                 ];
                 var rows = new Dictionary<string, MergeOrderRow>();
                 var result = await MergeOrderService.PlanAndTrialAsync("root", candidates, rows, git, validator,
-                    (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3","p4","p5"]}"""), (_, _) => { }, _ => { }, default);
+                    (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3","p4","p5"]}"""), (_, _, _) => { }, _ => { }, default);
                 Check(result.Order.SequenceEqual(["b", "c", "d"]) && result.GitOnlyReason == "fixture validator stopped" &&
                     calls.SequenceEqual(fallbackOnKnownFailure ? ["rootA", "rootB", "rootBA"] : ["rootA", "rootB", "rootBA", "rootBC"]),
                     "Wrong fallback prefix or extra Go calls");
                 Check(rows["a"].Status == "checkFailed" && rows["b"].Status == "passed" &&
                     rows["c"].Status == "gitOnly" && rows["d"].Status == "gitOnly" && rows["e"].Status == "unverified",
                     "Fallback promoted a known Go failure or blurred the Go-passed prefix");
+            }
+        });
+        await test("merge order progress counts Go-passed steps separately from Git simulations", async () =>
+        {
+            foreach (int? passedBeforeFallback in new int?[] { null, 0, 1, 3 })
+            {
+                var trace = new List<(int Verified, int Simulated, int Trials)>();
+                var downgraded = new List<(int Verified, int Simulated, int Trials)>();
+                var checks = 0;
+                var validator = new TrialValidator(_ =>
+                {
+                    if (passedBeforeFallback is null) throw new InvalidOperationException("Go was called after initial fallback");
+                    if (++checks <= passedBeforeFallback) return new("passed", "fixture pass");
+                    if (checks == passedBeforeFallback + 1) return new("notChecked", "fixture timeout");
+                    throw new InvalidOperationException("Go was called again after a timeout");
+                });
+                MergeOrderCandidate[] candidates = [
+                    new("p1", "a", "A", "root", "squash", false),
+                    new("p2", "b", "B", "root", "squash", false),
+                    new("p3", "c", "C", "root", "squash", false),
+                ];
+                var rows = new Dictionary<string, MergeOrderRow>();
+                var result = await MergeOrderService.PlanAndTrialAsync("root", candidates, rows,
+                    new TrialGit((tip, head) => new(tip + head, "merged")), validator,
+                    (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3"]}"""),
+                    (verified, simulated, trials) => trace.Add((verified, simulated, trials)), _ => { }, default,
+                    passedBeforeFallback is null ? new("unavailable", "fixture missing Go") : null,
+                    _ => downgraded.Add(trace.Count == 0 ? (0, 0, 0) : trace[^1]));
+                var passed = passedBeforeFallback ?? 0;
+                Check(result.Order.SequenceEqual(["a", "b", "c"]) &&
+                    trace.SequenceEqual(Enumerable.Range(0, 3).Select(i => (Math.Min(i, passed), i, i + 1))),
+                    "Git-only simulations inflated the Go-verified count or lost the cumulative step number");
+                Check(passed == 3 ? downgraded.Count == 0 : downgraded.Count == 1 && downgraded[0].Verified == passed,
+                    "The immediate downgrade reported the wrong Go-verified prefix");
             }
         });
         await test("merge order enforces pinned ancestors and cancellation despite model preference", async () =>
@@ -183,7 +217,7 @@ internal static class MergeOrderTests
                     Check(commit == "rootA", "Descendant tried first");
                     timeout.Cancel();
                     return new("passed", "fixture pass");
-                }), (_, _, _) => Task.FromResult("""{"order":["p2","p1"]}"""), (_, _) => { }, _ => { }, timeout.Token);
+                }), (_, _, _) => Task.FromResult("""{"order":["p2","p1"]}"""), (_, _, _) => { }, _ => { }, timeout.Token);
             Check(result.Order.SequenceEqual(["a"]) && rows["b"].Status == "notChecked", "Cancelled trial advanced beyond the verified prefix");
         });
         await test("merge order stops after unconfirmed validator cleanup even with an earlier passing prefix", async () =>
@@ -205,7 +239,7 @@ internal static class MergeOrderTests
             try
             {
                 await MergeOrderService.PlanAndTrialAsync("root", candidates, new(), git, validator,
-                    (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3"]}"""), (_, _) => { }, _ => { }, CancellationToken.None);
+                    (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3"]}"""), (_, _, _) => { }, _ => { }, CancellationToken.None);
                 throw new InvalidOperationException("Analysis returned an order after cleanup timed out.");
             }
             catch (MergeOrderCleanupException ex)
@@ -376,7 +410,7 @@ internal static class MergeOrderTests
             ];
             var rows = new Dictionary<string, MergeOrderRow>();
             var plan = await MergeOrderService.PlanAndTrialAsync(baseline, candidates, rows, git, validator,
-                (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3","p4"]}"""), (_, _) => { }, _ => { }, ct);
+                (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3","p4"]}"""), (_, _, _) => { }, _ => { }, ct);
             Check(plan.GitOnlyReason is not null && plan.Order.SequenceEqual(["first", "third", "missing"]) &&
                 rows["second"].Status == "checkFailed" && rows["first"].Status == "passed" &&
                 rows["third"].Status == "passed" && rows["missing"].Status == "gitOnly",
@@ -642,7 +676,7 @@ internal static class MergeOrderTests
                         Check(ids.SequenceEqual(["p1", "p2", "p3"]) && hints.Count() == 3,
                             "Unexpected model metadata; only opaque IDs and structural hints belong here");
                         return Task.FromResult("""{"order":["p1","p2","p3"]}""");
-                    }, (_, _) => { }, _ => { }, ct, baselineCheck);
+                    }, (_, _, _) => { }, _ => { }, ct, baselineCheck);
                 Check(result.Order.SequenceEqual(["first", "second"]) && result.GitOnlyReason == baselineCheck?.Detail &&
                     rows["pin"].Status == "unverified" && rows["pin"].Detail.Contains("submodule pin"),
                     "A pin change blocked unrelated candidates or earned a rank");
@@ -766,7 +800,7 @@ internal static class MergeOrderTests
             var validated = new List<string>();
             var plan = await MergeOrderService.PlanAndTrialAsync(sameTreeTarget, stack, [], git,
                 new TrialValidator(commit => { validated.Add(commit); return new("passed", "fixture pass"); }),
-                (_, _, _) => Task.FromResult("""{"order":["p2","p1"]}"""), (_, _) => { }, _ => { }, ct);
+                (_, _, _) => Task.FromResult("""{"order":["p2","p1"]}"""), (_, _, _) => { }, _ => { }, ct);
             Check(plan.Order.SequenceEqual(["first", "stacked"]) && validated.Count == 2,
                 "Equal-tree no-fast-forward must earn validation before its stacked dependent can advance");
             var equalTreeParents = (await git.RunAsync(["rev-list", "-1", "--parents", validated[0]], ct)).Text.Split(' ');

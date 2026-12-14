@@ -242,10 +242,10 @@ function mergeOrderProgress(p) {
     baseline: 'Checking the target baseline with Go vet…', planning: 'Planning candidate order…',
     gitOnly: 'Continuing with cumulative Git-only simulation…',
     trial: p.gitOnlyReason
-      ? `Simulating cumulative Git-only step ${p.verified + 1} of ${p.total} · trial ${p.trials}…`
-      : `Checking cumulative step ${p.verified + 1} of ${p.total} · trial ${p.trials}…`,
+      ? `Simulating cumulative Git-only step ${p.simulated + 1} of ${p.total} · trial ${p.trials}…`
+      : `Checking cumulative step ${p.simulated + 1} of ${p.total} · trial ${p.trials}…`,
     verifying: p.gitOnlyReason
-      ? `Rechecking pinned PR and target revisions · ${p.verified} cumulative steps simulated…`
+      ? `Rechecking pinned PR and target revisions · ${p.simulated} cumulative steps simulated…`
       : `Rechecking pinned PR and target revisions · ${p.verified} initially verified…`,
   })[p.stage] || 'Analysis in progress…';
   if (p.gitOnlyReason) MO.message += ` Go vet not verified: ${p.gitOnlyReason}`;

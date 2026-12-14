@@ -483,10 +483,12 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
           await start();
           for (const stage of ['gitOnly', 'trial', 'verifying']) {
             await evaluate(`onHostMessage({event:'mergeOrderProgress',data:{
-              runId:MO.run.id,stage:${JSON.stringify(stage)},verified:1,total:3,trials:2,
+              runId:MO.run.id,stage:${JSON.stringify(stage)},verified:${mode === 'mixed' ? 1 : 0},simulated:2,total:3,trials:2,
               base:'a'.repeat(40),gitOnlyReason:'fixture timeout'}})`);
             assert.match(await statusText(), /Go vet not verified: fixture timeout/);
             assert.doesNotMatch(await statusText(), /initially verified/);
+            if (stage === 'trial') assert.match(await statusText(), /Git-only step 3 of 3/);
+            if (stage === 'verifying') assert.match(await statusText(), /2 cumulative steps simulated/);
           }
           const action = `[data-key="${first}"] .c-pr`;
           const beforeReply = await mergeRows();

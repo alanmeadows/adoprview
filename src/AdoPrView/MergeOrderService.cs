@@ -11,7 +11,7 @@ namespace AdoPrView;
 internal sealed record MergeOrderCandidate(string Id, string Key, string Head, string Common, string Strategy, bool Assumed);
 internal sealed record MergeOrderHint(string First, string Second, int SharedPaths, bool FirstIsAncestor, bool SecondIsAncestor);
 internal sealed record MergeOrderProgress(Guid RunId, string Stage, int Verified, int Total, int Trials, string? Base,
-    string? GitOnlyReason = null);
+    string? GitOnlyReason = null, int Simulated = 0);
 internal sealed record MergeOrderRow(string Key, string Status, string Detail, string? Strategy = null, bool Assumed = false);
 internal sealed record MergeOrderResult(Guid RunId, string Status, string Detail, string Planner, string? Base,
     string[] Order, MergeOrderRow[] Rows, string? GitOnlyReason = null);
@@ -127,8 +127,8 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         var git = new MergeOrderGit(gitDirectory);
         var validator = new MergeOrderLocal(git, validatorDirectory, host);
 
-        void Progress(string stage, int verified = 0, int trials = 0) =>
-            progress(new(request.RunId, stage, verified, selection.Members.Length, trials, @base, gitOnlyReason));
+        void Progress(string stage, int verified = 0, int trials = 0, int simulated = 0) =>
+            progress(new(request.RunId, stage, verified, selection.Members.Length, trials, @base, gitOnlyReason, simulated));
         MergeOrderResult Result(string status, string detail) => new(request.RunId, status, detail, planner, @base,
             status == "complete" ? order : [], selection.Members.Select(p => rows.GetValueOrDefault(p.Key) ??
                 new(p.Key, "notChecked", "Not checked in this analysis.")).ToArray(), gitOnlyReason);
@@ -194,12 +194,17 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             Progress("planning");
             var outcome = await PlanAndTrialAsync(@base, [.. candidates], rows, git, validator,
                 (ids, hints, token) => _model.ProposeAsync(scratch, ids, hints, token),
-                (verified, trials) => Progress("trial", verified, trials), diagnostic, trialDeadline.Token, baseline,
-                reason => { gitOnlyReason = reason; Progress("gitOnly"); });
+                (verified, simulated, trials) => Progress("trial", verified, trials, simulated), diagnostic, trialDeadline.Token, baseline,
+                reason =>
+                {
+                    gitOnlyReason = reason;
+                    Progress("gitOnly", rows.Values.Count(row => row.Status == "passed"),
+                        simulated: rows.Values.Count(row => row.Status is "passed" or "gitOnly"));
+                });
             planner = outcome.Planner;
             order = outcome.Order;
             gitOnlyReason = outcome.GitOnlyReason;
-            Progress("verifying", order.Length);
+            Progress("verifying", order.Count(key => rows[key].Status == "passed"), simulated: order.Length);
             try { await prs.VerifyMergeOrderDefaultBranchAsync(selection.Group, ct); }
             catch (Exception ex) when (IsPinFailure(ex))
             { return Result("stale", "The repository's default branch could not be reverified. Refresh and rerun."); }
@@ -259,7 +264,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
 
     internal static async Task<(string Planner, string[] Order, string? GitOnlyReason)> PlanAndTrialAsync(string @base, MergeOrderCandidate[] candidates,
         Dictionary<string, MergeOrderRow> rows, IMergeOrderGit git, IMergeOrderValidator validator,
-        Func<string[], MergeOrderHint[], CancellationToken, Task<string>> propose, Action<int, int> progress,
+        Func<string[], MergeOrderHint[], CancellationToken, Task<string>> propose, Action<int, int, int> progress,
         Action<string> diagnostic, CancellationToken ct, MergeOrderCheck? baseline = null, Action<string>? onGitOnly = null)
     {
         var order = new List<string>();
@@ -320,7 +325,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 if (c is null) break;
                 ct.ThrowIfCancellationRequested();
                 attemptsOnTip.Add(c.Id);
-                progress(order.Count, ++trials);
+                progress(order.Count(key => rows[key].Status == "passed"), order.Count, ++trials);
                 var attempt = await git.MergeAsync(tip, c.Head, c.Strategy, ct);
                 if (attempt.Commit is null)
                 {
