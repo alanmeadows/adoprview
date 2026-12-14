@@ -233,6 +233,10 @@ public sealed partial class CopilotRunService : IAsyncDisposable
         lock (gate)
         {
             if (!runs.TryGetValue(runId, out entry)) return null;
+            if (entry.Completion.IsCompleted && entry.State.Status is "completed" or "failed" or "cancelled" &&
+                !entry.State.MayBeRunning && !entry.UncertainStop &&
+                (!entry.LaunchIntent || entry.TaskConfirmedStopped))
+                return entry.State;
         }
         // Signal first: neither durable IO nor output/notification locks may delay transport cancellation.
         var wasActive = entry.State.IsActive;

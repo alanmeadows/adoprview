@@ -102,6 +102,11 @@ fixtures can verify job assignment, recovery and exact descendant cancellation,
 but do not by themselves prove independence from that enclosing host's exit.
 Never silently use inherited-lifetime execution as production fallback.
 
+Late-Stop regressions use synthetic owned native exit receipts to verify that
+finished outcomes, diagnostics and retained work survive repeated Stop requests
+and reopening without new cancellation markers. The cancellation checks also
+cover active native jobs and WSL runs with pending history or cleanup.
+
 ## Offline checks
 
 PR video uses Windows media APIs through the Windows SDK target framework,
