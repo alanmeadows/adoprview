@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
+using System.IO;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using AdoPrView;
 
@@ -824,6 +826,43 @@ static class MergeChecksTests
             f.Store.Current.Whitelist.Add("stranger");
             f.Service.ApplyMonitoringSettings();
             Check(f.View(stranger).Gates["merge"].Detail?.Contains("paused without a verified eligible preview.") == true, "Watching did not refresh the merge tooltip: " + f.View(stranger).Gates["merge"].Detail);
+        });
+
+        await test("merge order bridge snapshot matches the browser contract", async () =>
+        {
+            using var f = new Fixture();
+            const string repoId = "00000000-0000-0000-0000-000000000002";
+            var refreshed = new DateTimeOffset(2026, 1, 2, 12, 0, 0, TimeSpan.Zero);
+            PrView Member(int id, string head) => new()
+            {
+                Key = $"{repoId}:{id}", Id = id, Title = $"Synthetic change {id}", Url = $"https://example.invalid/pr/{id}",
+                Org = "Example", Project = "Demo", ProjectId = "00000000-0000-0000-0000-000000000001",
+                Repo = "Shared Name", RepoId = repoId, Author = new("Fixture", null, null),
+                Created = refreshed.AddDays(-1), Updated = refreshed.AddMinutes(-id),
+                Lane = Lane.NeedsHuman, HumanActions = { "reviews" }, MergeStatus = "succeeded",
+                SourceBranch = $"change-{id}", TargetBranch = "trunk", TargetRef = "refs/heads/trunk",
+                CurrentSourceCommit = head, MergeOrderSourceCommit = head, MergeOrderIteration = 2,
+                CurrentTargetCommit = new string('a', 40), CurrentTargetRead = 3, MergeStrategy = "squash",
+            };
+            var snapshot = new Snapshot
+            {
+                Revision = 7, OrderRevision = 4, LastRefresh = refreshed,
+                Prs = [Member(1, new string('b', 40)), Member(2, new string('c', 40))],
+                DefaultBranches = new() { [RepoRef.KeyFor("Example", "Demo", "Shared Name")] = "refs/heads/trunk" },
+            };
+            string[] keys = [$"{repoId}:1", $"{repoId}:2"];
+            var request = new MergeOrderRequest(new Guid("00000000-0000-0000-0000-000000000003"), "needsHuman", "all", "", "", keys);
+            var selection = PrService.SelectMergeOrder(snapshot, f.Store.Current, request).Selection;
+            Check(selection.Members.Select(m => m.Key).SequenceEqual(keys), "Unexpected native merge-order candidates");
+
+            string? message = null;
+            var bridge = new Bridge(f.Service, f.Store, json => { message = json; return Task.CompletedTask; }, _ => { });
+            await bridge.PushSnapshotAsync(snapshot);
+            var actual = JsonNode.Parse(message!);
+            var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "merge-order-snapshot.json");
+            if (!JsonNode.DeepEquals(JsonNode.Parse(File.ReadAllText(path)), actual))
+                throw new Exception("Merge order snapshot contract changed. Actual envelope:\n" +
+                    actual!.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
         });
 
         await test("merge order snapshot sends the observed source head, including when a re-check sees a new head", async () =>

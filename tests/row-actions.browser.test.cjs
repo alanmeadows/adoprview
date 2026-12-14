@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
-const { mkdtemp, rm, mkdir, writeFile, readdir, rmdir } = require('node:fs/promises');
+const { mkdtemp, rm, mkdir, readFile, writeFile, readdir, rmdir } = require('node:fs/promises');
 const { existsSync } = require('node:fs');
 const { once } = require('node:events');
 const path = require('node:path');
@@ -402,10 +402,50 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       return { ...p, x: menu.x, y: menu.y };
     };
 
+    const mergeRows = () => evaluate(`[...document.querySelectorAll('#rows > .pr')].map(p=>[p.dataset.key,p.querySelector('[data-merge-rank]')?.textContent||''])`);
+    const clickControl = async selector => { await click(await elementPoint(selector)); await frame(); };
+    await t.test('Needs Human merge order consumes the native bridge snapshot', async () => {
+      const envelope = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
+      const first = '00000000-0000-0000-0000-000000000002:1', second = '00000000-0000-0000-0000-000000000002:2';
+      await reset();
+      try {
+        await evaluate(`{
+          window.contractSettings=S.settings;
+          window.contractRpc=window.MockHost.rpc;
+          window.contractRequests=[];
+          window.MockHost.rpc=async(method,p)=>{
+            if(method!=='analyzeMergeOrder')return window.contractRpc(method,p);
+            window.contractRequests.push(p);
+            return {runId:p.runId,status:'complete',planner:'fallback',base:'a'.repeat(40),
+              order:[...p.keys].reverse(),rows:p.keys.map(key=>({key,detail:'Synthetic validation'}))};
+          };
+          onHostMessage({event:'settings',data:{...S.settings,mergeOrderAllowValidation:true,
+            fixBackend:'windows-native',mergeOrderFallbackStrategy:'squash',hidden:[],ignoreDrafts:false}});
+          onHostMessage(${JSON.stringify(envelope)});
+        }`);
+        await clickControl('[data-lane="needsHuman"]');
+        const unranked = [[first, ''], [second, '']];
+        assert.deepEqual(await mergeRows(), unranked);
+        await clickControl('#mergeOrderToggle');
+        assert.deepEqual(await evaluate('window.contractRequests.map(p=>p.keys)'), [[first, second]]);
+        assert.deepEqual(await mergeRows(), [[second, 'Merge order #1'], [first, 'Merge order #2']]);
+
+        const stale = structuredClone(envelope);
+        stale.data.revision++;
+        stale.data.prs[0].currentSourceCommit = null;
+        await evaluate(`onHostMessage(${JSON.stringify(stale)})`);
+        await frame();
+        assert.deepEqual(await mergeRows(), unranked);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /could not verify one or more PR or target revisions/);
+      } finally {
+        await evaluate(`window.MockHost.rpc=window.contractRpc;clearMergeOrder();MO.open=false;S.settings=window.contractSettings;`);
+        await reset();
+      }
+    });
+
     await t.test('Needs Human merge order scopes, ranks, clears, and ignores late results', async () => {
       await reset();
-      const rows = () => evaluate(`[...document.querySelectorAll('#rows > .pr')].map(p=>[p.dataset.key,p.querySelector('[data-merge-rank]')?.textContent||''])`);
-      const clickControl = async selector => { await click(await elementPoint(selector)); await frame(); };
+      const rows = mergeRows;
       try {
         assert.equal(await evaluate(`document.querySelector('#mergeOrderToggle').hidden`), true);
         await evaluate(`{
