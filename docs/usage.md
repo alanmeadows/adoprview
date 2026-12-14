@@ -45,6 +45,11 @@ calls used see [DESIGN.md](DESIGN.md); for building and tests see
   and watched authors' PRs trigger notifications, the title/tray count and
   automatic merge re-checks.
 - Closing the window keeps it in the tray while notifications are on; exit from the tray menu.
+- New releases are checked at startup, hourly, and 30 minutes after a failed
+  check; **Settings > Updates > Check for updates** checks immediately. The
+  in-app notice appears for each new version; with Tray notifications on, a
+  desktop notice also appears once per version, as soon as a check finds it
+  while the window is not in use.
 - A custom four-note chime announces new **Needs Human** arrivals, even while
   the app is focused. Initial load and unchanged rows stay silent; simultaneous
   arrivals share one chime. Settings has independent **Tray notifications

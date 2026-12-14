@@ -162,6 +162,56 @@ static class UpdateTests
                 info.ArgumentList.SequenceEqual(["/SILENT", "/NORESTART", "/UPDATE"]), "Installer arguments are wrong");
             return Task.CompletedTask;
         });
+        await test("background update loop checks hourly, retries failures after 30 minutes and stops on cancellation", async () =>
+        {
+            UpdateState Ok(string latest) => new("0.1.3", latest, latest != "0.1.3", true, null, DateTimeOffset.UnixEpoch, null);
+            var results = new Queue<UpdateState>([Ok("0.1.3"), Ok("0.1.3") with { Latest = null, Error = "Update check failed: offline" }, Ok("0.2.0"), Ok("0.2.0")]);
+            var events = new List<string>();
+            using var cts = new CancellationTokenSource();
+            await MainWindow.RunUpdateLoopAsync(
+                ct => { ct.ThrowIfCancellationRequested(); var s = results.Dequeue(); events.Add("check " + (s.Error is null ? s.Latest : "error")); return Task.FromResult(s); },
+                s => s.Latest == "0.2.0" && events.Count(e => e == "check 0.2.0") == 1 ? throw new InvalidOperationException("delivery") : Task.CompletedTask,
+                ex => events.Add("delivery-failed"),
+                (delay, ct) => { events.Add("wait " + delay.TotalMinutes); if (results.Count == 0) cts.Cancel(); ct.ThrowIfCancellationRequested(); return Task.CompletedTask; },
+                cts.Token);
+            Check(events.SequenceEqual(["check 0.1.3", "wait 60", "check error", "wait 30", "check 0.2.0", "delivery-failed", "wait 60", "check 0.2.0", "wait 60"]),
+                "Update loop cadence was " + string.Join(", ", events));
+
+            var checks = 0;
+            using var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            await MainWindow.RunUpdateLoopAsync(ct => { checks++; ct.ThrowIfCancellationRequested(); return Task.FromResult(Ok("0.2.0")); },
+                _ => throw new Exception("published after cancellation"), _ => { }, (_, _) => Task.CompletedTask, canceled.Token);
+            Check(checks == 1, "Canceled update loop did not stop at the check");
+        });
+        await test("update desktop notice waits for an inactive window and enabled tray notifications, once per version", () =>
+        {
+            var available = new UpdateState("0.1.3", "0.2.0", true, true, null, DateTimeOffset.UnixEpoch, null);
+            string? announced = null;
+            var shown = new List<string>();
+            bool Try(UpdateState s, bool notifications = true, bool tray = true, bool active = false) =>
+                MainWindow.TryAnnounceUpdate(s, ref announced, notifications, tray, active, shown.Add);
+
+            Check(!Try(available, active: true) && announced is null, "Foreground window recorded or showed the update notice");
+            Check(!Try(available, notifications: false) && !Try(available, tray: false) && announced is null,
+                "Disabled or hidden tray notifications recorded the update notice");
+            Check(!Try(available with { Available = false }) && !Try(available with { Latest = null }) && announced is null, "Unavailable update was announced");
+            Check(Try(available) && announced == "0.2.0", "Background window with notifications enabled missed the update notice");
+            Check(!Try(available) && !Try(available, active: true), "Same version was announced twice");
+            Check(Try(available with { Latest = "0.2.1" }) && announced == "0.2.1", "A newer version was not announced");
+            Check(shown.SequenceEqual(["0.2.0", "0.2.1"]), "Unexpected notices: " + string.Join(", ", shown));
+
+            announced = null;
+            Check(Throws(() => MainWindow.TryAnnounceUpdate(available, ref announced, true, true, false, _ => throw new InvalidOperationException("tray"))) &&
+                announced is null, "A failed notice was recorded as announced");
+            return Task.CompletedTask;
+        });
+    }
+
+    static bool Throws(Action action)
+    {
+        try { action(); return false; }
+        catch (InvalidOperationException) { return true; }
     }
 
     static async Task InDir(Func<string, Task> body)
