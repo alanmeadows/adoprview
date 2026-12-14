@@ -185,7 +185,7 @@ function toast(text, kind = 'ok', action, sticky = false) {
     if (!a) continue;
     const b = document.createElement('button');
     b.textContent = a.label;
-    b.onclick = () => { a.run(); el.remove(); };
+    b.onclick = () => { a.run(); if (a.dismiss !== false) el.remove(); };
     if (S.drawer) { S.drawerInert.set(b, b.inert); b.inert = true; }
     el.appendChild(b);
   }
@@ -202,7 +202,7 @@ function setUpdate(state) {
     S.updateToast?.remove(); S.updateToast = null;
     S.updateAnnounced = key;
     if (key) S.updateToast = toast(`ADO PR View v${state.latest} is available (you have v${state.current}). Upgrade to get the latest version.`, 'info',
-      state.canInstall ? { label: 'Upgrade', run: () => void installUpdate() }
+      state.canInstall ? { label: 'Upgrade', run: () => void installUpdate(), dismiss: false }
         : state.releaseUrl ? { label: 'View release', run: () => void openRelease() } : null, true);
   }
   if (S.drawer) renderDrawer();

@@ -147,6 +147,11 @@ node --test tests\row-actions.browser.test.cjs
 powershell -NoProfile -ExecutionPolicy Bypass -File tests\install-guide.tests.ps1
 ```
 
+The frontend suite covers the sticky update banner with synthetic host replies:
+declining Upgrade, clicking while busy, or a rejected download keeps the banner
+available for retry. Explicit Dismiss, View release and other toast actions still
+dismiss their notifications. No installer is launched by these checks.
+
 `ADOPRVIEW_TEST_FILTER=Video|Explain` selects source/video/native offline
 regressions, including fake Azure CLI/HTTP resource discovery, denied synthesis,
 SSML escaping, media validation failure, cancellation and range requests.
