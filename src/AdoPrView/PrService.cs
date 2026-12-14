@@ -92,6 +92,7 @@ public sealed partial class PrService
     static string Api(string org, string project) => $"https://dev.azure.com/{Esc(org)}/{Esc(project)}/_apis/";
     static string S(JsonNode? n) => n is null ? "" : n is JsonValue v && v.TryGetValue<string>(out var s) ? s : n.ToString();
     static bool B(JsonNode? n) => n is JsonValue v && v.TryGetValue<bool>(out var b) && b;
+    static bool? OptionalBool(JsonNode? n) => n is JsonValue v && v.TryGetValue<bool>(out var b) ? b : null;
     static int? I(JsonNode? n) => n is JsonValue v ? (v.TryGetValue<int>(out var i) ? i : int.TryParse(S(n), out var j) ? j : null) : null;
     static DateTimeOffset D(JsonNode? n) => DateTimeOffset.TryParse(S(n), out var d) ? d : DateTimeOffset.MinValue;
     static string Branch(string refName) => refName.StartsWith("refs/heads/") ? refName["refs/heads/".Length..] : refName;
@@ -414,6 +415,8 @@ public sealed partial class PrService
             MergeStatus = S(pr["mergeStatus"]),
             AutoCompleteBy = AutoCompleteBy(pr),
             MergeStrategy = S(pr["completionOptions"]?["mergeStrategy"]),
+            AutoCompleteDeleteSourceBranch = OptionalBool(pr["completionOptions"]?["deleteSourceBranch"]),
+            AutoCompleteTransitionWorkItems = OptionalBool(pr["completionOptions"]?["transitionWorkItems"]),
             Lane = Lane.Waiting,
         };
         MarkWatched([view]);
@@ -479,6 +482,8 @@ public sealed partial class PrService
             Description = S(pr["description"]),
             AutoCompleteBy = AutoCompleteBy(pr),
             MergeStrategy = S(pr["completionOptions"]?["mergeStrategy"]),
+            AutoCompleteDeleteSourceBranch = OptionalBool(pr["completionOptions"]?["deleteSourceBranch"]),
+            AutoCompleteTransitionWorkItems = OptionalBool(pr["completionOptions"]?["transitionWorkItems"]),
         };
         ReadMergeFields(view, pr);
         MarkWatched([view]);
@@ -921,6 +926,14 @@ public sealed partial class PrService
                 var updated = await RefreshOneCoreAsync(key);
                 if ((updated.AutoCompleteBy is not null) != enable)
                     throw new InvalidOperationException("ADO did not confirm the requested auto-complete state. Refresh the PR before retrying; no success is assumed.");
+                if (enable && (
+                    !string.IsNullOrEmpty(updated.MergeStrategy) &&
+                        !updated.MergeStrategy.Equals(body["completionOptions"]!["mergeStrategy"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase) ||
+                    updated.AutoCompleteDeleteSourceBranch is { } deleteSourceBranch &&
+                        deleteSourceBranch != body["completionOptions"]!["deleteSourceBranch"]!.GetValue<bool>() ||
+                    updated.AutoCompleteTransitionWorkItems is { } transitionWorkItems &&
+                        transitionWorkItems != body["completionOptions"]!["transitionWorkItems"]!.GetValue<bool>()))
+                    throw new InvalidOperationException("ADO returned different auto-complete merge options than requested. The refreshed PR shows ADO's actual state; review it in Azure DevOps before retrying. No rollback or retry was attempted.");
                 return updated;
             }
             finally { _refreshGate.Release(); }

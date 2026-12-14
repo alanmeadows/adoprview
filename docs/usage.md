@@ -428,6 +428,10 @@ It is still a cancel toggle, not disabled; the expanded row also retains
 Pending requests guard both controls, and failures/read-back mismatches show
 explicit feedback rather than a success state. Refresh, collapse and another
 PR selection do not reset the authoritative state or move neighboring rows.
+If ADO explicitly returns a different merge strategy or opposing source-branch
+deletion/work-item option, the app reports the mismatch and keeps ADO's actual
+refreshed state. It does not roll back or replay the request. Omitted options
+are not treated as contradictions; review unexpected settings in Azure DevOps.
 
 ## Explain this PR
 

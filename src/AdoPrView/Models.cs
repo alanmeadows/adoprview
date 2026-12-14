@@ -78,6 +78,8 @@ public sealed class PrView
     internal bool MergeRecheckRetryEligible { get; set; }
     public string? AutoCompleteBy { get; init; }
     public string? MergeStrategy { get; init; }
+    internal bool? AutoCompleteDeleteSourceBranch { get; init; }
+    internal bool? AutoCompleteTransitionWorkItems { get; init; }
     public Lane Lane { get; set; }
     public List<string> Blockers { get; private set; } = new();
     public List<string> Waiting { get; private set; } = new();
