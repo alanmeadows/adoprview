@@ -139,6 +139,12 @@ retained normally; cleanup failures are surfaced rather than silently ignored.
 
 No live approval, PR or auth requests are made:
 
+Update-check fixtures hold synthetic HTTP responses to verify that overlapping
+automatic/manual checks share a request, cancellation reaches both callers, and
+a late response from a replaced app lifetime cannot overwrite the current release
+or its installer. A replacement lifetime waits for the active check before making
+its own fresh request. Select them with `ADOPRVIEW_TEST_FILTER=update check`.
+
 ```powershell
 dotnet build tests\AdoPrView.Tests -c Release -warnaserror
 dotnet run --project tests\AdoPrView.Tests -c Release --no-build

@@ -25,6 +25,9 @@ public sealed partial class UpdateService
     readonly string _appDir;
     readonly Func<string?> _installLocation;
     readonly object _gate = new();
+    Task<UpdateState>? _check;
+    CancellationToken _checkToken;
+    readonly SemaphoreSlim _checkGate = new(1, 1);
     Installer? _installer;
     FileStream? _lock;
     string? _staged;
@@ -50,7 +53,25 @@ public sealed partial class UpdateService
     [GeneratedRegex("^sha256:([0-9a-fA-F]{64})$")]
     private static partial Regex DigestPattern();
 
-    public async Task<UpdateState> CheckAsync(CancellationToken ct)
+    public Task<UpdateState> CheckAsync(CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return Task.FromCanceled<UpdateState>(ct);
+        lock (_gate)
+        {
+            if (_check is { IsCompleted: false } && _checkToken == ct) return _check;
+            _checkToken = ct;
+            return _check = CheckSerialAsync(ct);
+        }
+    }
+
+    async Task<UpdateState> CheckSerialAsync(CancellationToken ct)
+    {
+        await _checkGate.WaitAsync(ct);
+        try { return await CheckCoreAsync(ct); }
+        finally { _checkGate.Release(); }
+    }
+
+    async Task<UpdateState> CheckCoreAsync(CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
         string? latest = null, releaseUrl = null;
@@ -68,6 +89,7 @@ public sealed partial class UpdateService
             var match = TagPattern().Match(tag);
             if (!match.Success) throw new InvalidOperationException($"Latest release tag '{tag}' is not in vMAJOR.MINOR.PATCH form.");
             var version = new Version(int.Parse(match.Groups[1].Value), int.Parse(match.Groups[2].Value), int.Parse(match.Groups[3].Value));
+            ct.ThrowIfCancellationRequested();
             latest = version.ToString(3);
             releaseUrl = (string?)release["html_url"];
             _installer = null;
