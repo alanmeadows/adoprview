@@ -661,7 +661,7 @@ public sealed class MainWindow : Window, IApprovalUi
         while (true)
         {
             var wake = _wake = new CancellationTokenSource();
-            await _prs.RefreshAsync(reorder: Interlocked.Exchange(ref _reorderRequested, 0) != 0);
+            await _prs.RefreshAsync(reorder: Interlocked.Exchange(ref _reorderRequested, 0) != 0, waitForGate: true);
             try { await Task.Delay(TimeSpan.FromSeconds(Math.Max(30, _store.Current.RefreshSeconds)), wake.Token); }
             catch (TaskCanceledException) { }
         }

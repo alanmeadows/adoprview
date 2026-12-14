@@ -137,11 +137,11 @@ public sealed partial class PrService
 
     // ---------------------------------------------------------------- refresh
 
-    public async Task RefreshAsync(bool forceMergeCheck = false, bool reorder = false)
+    public async Task RefreshAsync(bool forceMergeCheck = false, bool reorder = false, bool waitForGate = false)
     {
         if (reorder) Interlocked.Exchange(ref _orderRequested, 1);
         if (forceMergeCheck) Interlocked.Exchange(ref _forceMergeRequested, 1);
-        if (!await _refreshGate.WaitAsync(0)) return;
+        if (!await _refreshGate.WaitAsync(waitForGate ? Timeout.Infinite : 0)) return;
         var prev = Current;
         try
         {
