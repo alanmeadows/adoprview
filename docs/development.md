@@ -89,6 +89,11 @@ dotnet run --project tests\AdoPrView.Tests -c Release
 Remove-Item Env:\ADOPRVIEW_TEST_FILTER
 ```
 
+`CopilotSourceTests.cs` also replaces the published dashboard snapshot during a
+failed-build log read. Fix rejects completed, inactive, ignored-draft or
+identity-mismatched replacements; an equivalent active row keeps the original
+captured PR, source ref/commit, prompt and settings.
+
 The separate supervisor runs from an immutable versioned deployment outside the
 installer's app directory: `CopilotRuns\supervisors\<content-hash>`.
 `AdoPrView.FixSupervisor` is a separate self-contained host; release packaging
