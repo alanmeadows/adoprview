@@ -594,6 +594,37 @@ static class MergeChecksTests
                 f.View(p).MergeRecheckError is null, "Automatic retry did not resume at the accepted deadline and clear the error");
         });
 
+        await test("failed manual preflight applies completion observed by its build before choosing retry backoff", async () =>
+        {
+            using var f = new Fixture();
+            var p = f.Add(); p.Preview = Fixture.New; f.ReturnQueued = false;
+            await f.Service.RefreshAsync();
+            var requestedAt = f.View(p).MergeRecheckRequestedAt;
+            f.Clock.Advance(TimeSpan.FromMinutes(1));
+            f.Complete(p);
+            p.Source = Fixture.New;
+            f.BeforePrRead = (pr, read) => { if (pr == p && read == 5) f.FailPrs.Add(pr.Key); };
+            try
+            {
+                await f.Service.RestartMergeAsync(p.Key);
+                throw new Exception("Manual preflight failure was swallowed");
+            }
+            catch (InvalidOperationException ex) { Check(ex.Message.Contains("403"), "Manual preflight error lost its cause"); }
+            var view = f.View(p);
+            Check(f.Patches.Count == 1 && !view.MergeRecheckAwaitingEvidence &&
+                view.MergeRecheckRequestedAt == requestedAt && view.MergeRecheckError!.Contains("403") &&
+                view.MergeRecheckRetryAt == f.Clock.GetUtcNow().AddSeconds(120),
+                "Fresh build completion was applied after choosing the failure deadline");
+            f.FailPrs.Clear();
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 1 && f.View(p).MergeRecheckError!.Contains("403"),
+                "Failure backoff was bypassed or its error hidden");
+            f.Clock.Advance(TimeSpan.FromSeconds(120));
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 2 && f.View(p).MergeRecheckError is null,
+                "New revisions inherited the completed request's longer cooldown");
+        });
+
         await test("failed restart for new revisions uses short backoff after an accepted merge evaluation completes", async () =>
         {
             using var f = new Fixture();
