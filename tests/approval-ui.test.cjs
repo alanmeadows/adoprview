@@ -17,7 +17,7 @@ function setup(search = '?mock=1', native = false) {
     classList: { toggle() {} }, addEventListener() {}, querySelectorAll: () => [],
     insertAdjacentHTML(_, html) { this.innerHTML += html; },
     showModal() { this.open = true; }, close() { this.open = false; },
-    appendChild(child) { this.children.push(child); }, remove() {},
+    appendChild(child) { this.children.push(child); }, remove() { this.removed = true; },
     setAttribute() {},
   });
   const document = {
@@ -58,6 +58,74 @@ function setup(search = '?mock=1', native = false) {
   hooks.S.snap = { prs: [pr], lastRefresh: new Date().toISOString(), approvalProvider: { name: 'Sample approval' } };
   return { hooks, pr, window, elements, dialogs, document, context, element, sent };
 }
+
+test('update banner survives declining Upgrade and stays dismissed after explicit Dismiss', () => {
+  const { hooks, window, context, dialogs } = setup();
+  window.confirm = text => { dialogs.push(text); return false; };
+  window.MockHost.rpc = () => assert.fail('Declined upgrade must not call the host');
+  vm.runInContext("setUpdate({ available: true, canInstall: true, latest: '2.0', current: '1.0' })", context);
+  const banner = hooks.S.updateToast;
+  banner.children[0].onclick();
+  assert.equal(dialogs.length, 1);
+  assert.ok(!banner.removed);
+  assert.equal(hooks.S.updateBusy, false);
+  vm.runInContext('setUpdate(S.update)', context);
+  assert.equal(hooks.S.updateToast, banner);
+  banner.children[1].onclick();
+  assert.equal(banner.removed, true);
+  vm.runInContext('setUpdate(S.update)', context);
+  assert.equal(hooks.S.updateToast, banner);
+  assert.equal(banner.removed, true);
+});
+
+test('update banner survives a rejected download and Upgrade can retry', async () => {
+  const { hooks, window, context, elements } = setup();
+  let installs = 0;
+  window.MockHost.rpc = async method => {
+    assert.equal(method, 'installUpdate');
+    installs++;
+    throw Error('Synthetic download rejected');
+  };
+  vm.runInContext("setUpdate({ available: true, canInstall: true, latest: '2.0', current: '1.0' })", context);
+  const banner = hooks.S.updateToast;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    banner.children[0].onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(installs, attempt);
+    assert.ok(!banner.removed);
+    assert.equal(hooks.S.updateBusy, false);
+    assert.match(elements.get('#toasts').children.at(-1).innerHTML, /Synthetic download rejected/);
+  }
+});
+
+test('update banner survives Upgrade while an update operation is busy', () => {
+  for (const busy of ['check', 'install']) {
+    const { hooks, window, context, dialogs } = setup();
+    window.MockHost.rpc = () => assert.fail('Busy upgrade must not call the host');
+    vm.runInContext("setUpdate({ available: true, canInstall: true, latest: '2.0', current: '1.0' })", context);
+    const banner = hooks.S.updateToast;
+    hooks.S.updateBusy = busy;
+    banner.children[0].onclick();
+    assert.ok(!banner.removed);
+    assert.equal(hooks.S.updateBusy, busy);
+    assert.equal(dialogs.length, 0);
+  }
+});
+
+test('View release and ordinary toast actions still dismiss their notifications', () => {
+  const { hooks, window, context } = setup();
+  const calls = [];
+  window.MockHost.rpc = async (method, params) => { calls.push({ method, ...params }); };
+  vm.runInContext("setUpdate({ available: true, canInstall: false, latest: '2.0', current: '1.0', releaseUrl: 'https://example.com/release' })", context);
+  const banner = hooks.S.updateToast;
+  banner.children[0].onclick();
+  assert.equal(banner.removed, true);
+  assert.deepEqual(calls, [{ method: 'openUrl', url: 'https://example.com/release' }]);
+  const ordinary = vm.runInContext("toast('Synthetic action', 'info', { label: 'Act', run: () => { S.testToastAction = true; } })", context);
+  ordinary.children[0].onclick();
+  assert.equal(hooks.S.testToastAction, true);
+  assert.equal(ordinary.removed, true);
+});
 
 test('expanded AI tools precede full diagnostics, Fix has one stable home, and approvals lead without hiding outstanding votes', () => {
   const { hooks, pr } = setup();
