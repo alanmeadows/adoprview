@@ -511,6 +511,9 @@ internal static class NativeFixStartTests
                 using var supervisor = System.Diagnostics.Process.GetProcessById(receipt.SupervisorPid);
                 Check(supervisor.StartTime.ToUniversalTime().Ticks == receipt.SupervisorStartedTicks &&
                     supervisor.MainModule!.FileName == original.SupervisorExecutable, "Supervisor did not load from its owned stable deployment");
+                var reused = NativeFixDeployment.Ensure(app, fixture.State);
+                Check(reused.BundleId == original.SupervisorBundleId && reused.Executable == original.SupervisorExecutable,
+                    "Unchanged payload did not reuse the running supervisor deployment");
                 if (File.Exists(Path.Combine(payload, "coreclr.dll")))
                     Check(supervisor.Modules.Cast<System.Diagnostics.ProcessModule>().Any(module =>
                         module.ModuleName.Equals("coreclr.dll", StringComparison.OrdinalIgnoreCase) &&

@@ -75,6 +75,28 @@ if (-not (Test-Path -LiteralPath $shortcut)) { throw 'Start Menu shortcut was no
 if ((Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion -ne $Version) { throw 'Per-user uninstall entry has the wrong version.' }
 Write-Output 'Per-user install matches the ZIP byte-for-byte; shortcut and uninstall entry present.'
 
+$previousPayload = $env:ADOPRVIEW_TEST_NATIVE_SUPERVISOR_PAYLOAD
+$previousFilter = $env:ADOPRVIEW_TEST_FILTER
+try {
+    $env:ADOPRVIEW_TEST_NATIVE_SUPERVISOR_PAYLOAD = Join-Path $dir 'FixSupervisor'
+    $env:ADOPRVIEW_TEST_FILTER = 'Native Fix separate stable supervisor survives disposable app upgrade and exact new-dashboard Stop'
+    $testProject = Join-Path $PSScriptRoot '..\..\tests\AdoPrView.Tests'
+    $output = @(dotnet run --project $testProject -c Release --no-build)
+    Write-Output $output
+    if ($LASTEXITCODE -ne 0) { throw "Installed supervisor test failed with exit code $LASTEXITCODE." }
+    $passes = @($output -cmatch '^PASS ')
+    if ($passes.Count -ne 1 -or $passes[0] -cne "PASS $env:ADOPRVIEW_TEST_FILTER") {
+        throw 'Expected exactly one passing native supervisor upgrade test.'
+    }
+    if (-not ($output -cmatch '^NATIVE-UPGRADE self-contained=True;')) {
+        throw 'Native upgrade test did not confirm a self-contained supervisor.'
+    }
+}
+finally {
+    $env:ADOPRVIEW_TEST_NATIVE_SUPERVISOR_PAYLOAD = $previousPayload
+    $env:ADOPRVIEW_TEST_FILTER = $previousFilter
+}
+
 $png = Join-Path $env:RUNNER_TEMP 'installed-mock.png'
 $capture = Start-Process -FilePath (Join-Path $dir 'AdoPrView.exe') -ArgumentList '--mock', '--screenshot', "`"$png`"" -PassThru
 if (-not $capture.WaitForExit(120000)) { Stop-Process -Id $capture.Id; throw 'Installed app did not finish a mock screenshot within 120 seconds.' }
