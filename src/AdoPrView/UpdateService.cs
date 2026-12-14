@@ -83,13 +83,12 @@ public sealed partial class UpdateService
             using var response = await _http.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode)
                 throw new InvalidOperationException($"GitHub returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}).");
-            var json = await response.Content.ReadAsStringAsync(timeout.Token);
-            ct.ThrowIfCancellationRequested();
-            var release = JsonNode.Parse(json)!;
+            var release = JsonNode.Parse(await response.Content.ReadAsStringAsync(timeout.Token))!;
             var tag = (string?)release["tag_name"] ?? "";
             var match = TagPattern().Match(tag);
             if (!match.Success) throw new InvalidOperationException($"Latest release tag '{tag}' is not in vMAJOR.MINOR.PATCH form.");
             var version = new Version(int.Parse(match.Groups[1].Value), int.Parse(match.Groups[2].Value), int.Parse(match.Groups[3].Value));
+            ct.ThrowIfCancellationRequested();
             latest = version.ToString(3);
             releaseUrl = (string?)release["html_url"];
             _installer = null;
