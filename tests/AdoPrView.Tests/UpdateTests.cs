@@ -80,6 +80,41 @@ static class UpdateTests
                 catch (InvalidOperationException) { }
             }
         }));
+        await test("update check keeps a validated offer through an outage but drops a revoked installer", () => InDir(async dir =>
+        {
+            var release = Release("v0.2.0");
+            var status = HttpStatusCode.OK;
+            var service = new UpdateService(new FakeHandler(request => Task.FromResult(request.RequestUri!.Host == "api.github.com"
+                ? new HttpResponseMessage(status) { Content = new StringContent(release) }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Payload) })),
+                new Version(0, 1, 3), dir, dir, () => dir);
+            var offer = await service.CheckAsync(default);
+            status = HttpStatusCode.ServiceUnavailable;
+            var failed = await service.CheckAsync(default);
+            Check(failed.Error?.Contains("503") == true && service.Current == failed &&
+                failed == offer with { CheckedAt = failed.CheckedAt, Error = failed.Error }, "Outage lost the validated offer");
+            var path = await service.DownloadAsync(default);
+            try { Check(File.ReadAllBytes(path).AsSpan().SequenceEqual(Payload), "Retained installer did not download"); }
+            finally { service.Abandon(path); }
+
+            status = HttpStatusCode.OK;
+            var recovered = await service.CheckAsync(default);
+            Check(recovered == offer with { CheckedAt = recovered.CheckedAt }, "Recovery changed the offer or kept the error");
+
+            foreach (var revoked in new[] { HttpStatusCode.OK, HttpStatusCode.NotFound })
+            {
+                status = revoked;
+                release = Release("v0.2.0", digest: "");
+                Check(await service.CheckAsync(default) is { Available: false, CanInstall: false, Error: not null },
+                    $"Missing digest or release retained the previous offer ({status})");
+                try { await service.DownloadAsync(default); Check(false, "Download allowed after revocation"); }
+                catch (InvalidOperationException) { }
+
+                status = HttpStatusCode.OK;
+                release = Release("v0.2.0");
+                Check((await service.CheckAsync(default)).CanInstall, "Valid replacement was not offered");
+            }
+        }));
         await test("update download verifies installer, sweeps stale attempts and holds the handoff lock", () => InDir(async dir =>
         {
             var stale = Directory.CreateDirectory(Path.Combine(dir, Guid.NewGuid().ToString("N"))).FullName;
