@@ -165,9 +165,115 @@ internal static class MergeOrderTests
         {
             await test("merge order detects cgo in test-only dependencies but not ordinary standard-library tests",
                 () => TestOnlyCgoAsync(backend));
+            if (backend == "windows-native")
+                await test("merge order preserves a verified prefix after cumulative import cycles with cgo disabled",
+                    CumulativeImportCycleAsync);
             if (backend != "windows-native")
                 await test("merge order WSL cancellation reaps a descendant even in a separate process group", () => WslCancellationAsync(backend));
         }
+    }
+
+    static async Task CumulativeImportCycleAsync()
+    {
+        var root = Directory.CreateTempSubdirectory("adoprview-merge-order-cycle-").FullName;
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var ct = limit.Token;
+        try
+        {
+            var fixture = Directory.CreateDirectory(Path.Combine(root, "fixture")).FullName;
+            var source = new MergeOrderGit(fixture);
+            async Task<string> Git(params string[] args)
+            {
+                var result = await source.RunAsync(args, ct);
+                Check(result.ExitCode == 0, string.Join(" ", args) + ": " + result.Error);
+                return result.Text;
+            }
+            void Write(string path, string content)
+            {
+                var full = Path.Combine(fixture, path);
+                Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+                File.WriteAllText(full, content);
+            }
+            async Task<string> Commit(string name)
+            {
+                await Git("add", ".");
+                await Git("commit", "-m", name);
+                return await Git("rev-parse", "HEAD");
+            }
+            await Git("init", "--template=", "--initial-branch=main", "--object-format=sha1");
+            Write("go.mod", "module synthetic.example/cycle\n\ngo 1.20\n");
+            Write(@"a\a.go", "package a\n\nconst Value = 1\n");
+            Write(@"b\b.go", "package b\n\nconst Value = 2\n");
+            var baseline = await Commit("baseline");
+            Write(@"a\a.go", "package a\n\nimport \"synthetic.example/cycle/b\"\n\nconst Value = b.Value\n");
+            var first = await Commit("a imports b");
+            await Git("checkout", "-b", "second", baseline);
+            Write(@"b\b.go", "package b\n\nimport \"synthetic.example/cycle/a\"\n\nconst Value = a.Value\n");
+            var second = await Commit("b imports a");
+            await Git("checkout", "-b", "third", baseline);
+            Write("independent.go", "package fixture\n\nconst Independent = 3\n");
+            var third = await Commit("independent candidate");
+            Write("go.mod", "module synthetic.example/cycle\n\ngo 1.20\n\nrequire synthetic.invalid/uncached v0.0.0\n");
+            Write("missing.go", "package fixture\n\nimport _ \"synthetic.invalid/uncached\"\n");
+            var missing = await Commit("uncached dependency");
+            await Git("checkout", "-b", "cycle", first);
+            Write(@"b\b.go", "package b\n\nimport \"synthetic.example/cycle/a\"\n\nconst Value = a.Value\n");
+            var cycle = await Commit("cumulative import cycle");
+            Write(@"nested\go.mod", "module synthetic.example/nested\n\ngo 1.20\n\nrequire synthetic.invalid/uncached v0.0.0\n");
+            Write(@"nested\missing.go", "package nested\n\nimport _ \"synthetic.invalid/uncached\"\n");
+            var cycleWithMissing = await Commit("cycle followed by unavailable module");
+
+            var isolated = Directory.CreateDirectory(Path.Combine(root, "isolated")).FullName;
+            var git = new MergeOrderGit(isolated);
+            await git.InitAsync(ct);
+            var objects = Path.Combine(fixture, ".git", "objects");
+            foreach (var file in Directory.EnumerateFiles(objects, "*", SearchOption.AllDirectories))
+            {
+                var destination = Path.Combine(isolated, "objects", Path.GetRelativePath(objects, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(file, destination);
+            }
+            var goPath = Path.GetDirectoryName(MergeOrderGo.FindWindowsGo(Environment.GetEnvironmentVariable("PATH"))
+                ?? throw new InvalidOperationException("The real-Go test requires installed native Go."))!;
+            var work = Path.Combine(root, "validator");
+            var validator = new MergeOrderLocal(git, work, ("windows-native", null), goPath);
+            var ready = await validator.PrepareAsync(ct);
+            Check(ready.Status == "passed", ready.Detail);
+            var go = new MergeOrderGo(("windows-native", null), goPath);
+            var cgoDefault = await go.RunAsync(work, ["env", "CGO_ENABLED"], ct);
+            Check(cgoDefault.ExitCode == 0 && cgoDefault.Text == "0",
+                "The import-cycle regression requires cgo disabled on the compiler-free native PATH.");
+            foreach (var commit in new[] { baseline, first, second, third })
+            {
+                var check = await validator.CheckAsync(commit, ct);
+                Check(check.Status == "passed", $"An independent candidate failed: {check.Status}: {check.Detail}");
+            }
+            var probeDir = Path.Combine(work, "probe");
+            await git.ExportTreeAsync(cycle, probeDir, ct);
+            var probe = await go.ListCgoPackagesAsync(work, "probe", ct);
+            Check(probe.ExitCode == 1 && probe.Error.Contains("import cycle not allowed", StringComparison.Ordinal),
+                "The real offline cgo probe did not reproduce an import cycle: " + probe.Error);
+            var rejected = await validator.CheckAsync(cycle, ct);
+            Check(rejected.Status == "checkFailed", $"An import cycle was misclassified: {rejected.Status}: {rejected.Detail}");
+            foreach (var commit in new[] { missing, cycleWithMissing })
+            {
+                var check = await validator.CheckAsync(commit, ct);
+                Check(check.Status == "unavailable", $"Uncached dependencies were not unavailable: {check.Status}: {check.Detail}");
+            }
+
+            MergeOrderCandidate[] candidates = [
+                new("p1", "first", first, baseline, "squash", true),
+                new("p2", "second", second, baseline, "squash", true),
+                new("p3", "third", third, baseline, "squash", true),
+            ];
+            var rows = new Dictionary<string, MergeOrderRow>();
+            var plan = await MergeOrderService.PlanAndTrialAsync(baseline, candidates, rows, git, validator,
+                (_, _, _) => Task.FromResult("""{"order":["p1","p2","p3"]}"""), (_, _) => { }, _ => { }, ct);
+            Check(!plan.ValidationUnavailable && plan.Order.SequenceEqual(["first", "third"]) &&
+                rows["second"].Status == "checkFailed",
+                "An import cycle discarded the verified prefix or prevented the later independent candidate from earning a rank.");
+        }
+        finally { await MergeOrderGit.DeleteOwnedDirectoryAsync(root); }
     }
 
     static async Task TestOnlyCgoAsync(string backend)
