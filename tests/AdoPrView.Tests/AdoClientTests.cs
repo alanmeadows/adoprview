@@ -61,28 +61,54 @@ static class AdoClientTests
         foreach (var cancelled in new[] { false, true })
             await test($"ADO pacing preserves headers plus stalled body deadline and disposal (text={text}, cancelled={cancelled})", async () =>
             {
-                var clock = Stopwatch.StartNew();
-                var body = new Body((_, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct));
-                using var handler = new Handler(async (_, ct) =>
+                var clock = new TimeoutClock();
+                var headers = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var bodyToken = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var body = new Body((_, ct) =>
                 {
-                    await Task.Delay(500, ct);
-                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = body };
+                    bodyToken.SetResult(ct);
+                    return Task.Delay(Timeout.InfiniteTimeSpan, ct);
                 });
-                using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(1) };
+                using var handler = new Handler((_, ct) => headers.Task.WaitAsync(ct));
+                using var http = new HttpClient(handler) { Timeout = TimeSpan.FromHours(1) };
                 using var cancel = new CancellationTokenSource();
-                var client = Client(http);
+                var client = new AdoClient(http, _ => Task.FromResult(new AuthenticationHeaderValue("Bearer", "offline")), timeoutTime: clock);
                 Task first = text ? client.GetTextAsync(Url, cancel.Token) : client.GetAsync(Url, cancel.Token);
-                await body.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
-                if (cancelled) cancel.Cancel();
-                try { await first; throw new Exception("Stalled response completed without cancellation"); }
-                catch (OperationCanceledException ex)
+                try
                 {
-                    Check(cancelled ? cancel.IsCancellationRequested : ex.InnerException is TimeoutException,
-                        "User cancellation and HTTP timeout were confused");
+                    clock.Advance(TimeSpan.FromMinutes(40));
+                    headers.SetResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = body });
+                    var ct = await bodyToken.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    clock.Advance(TimeSpan.FromMinutes(19));
+                    Check(!ct.IsCancellationRequested && !first.IsCompleted, "Request expired before its original deadline");
+                    if (cancelled) cancel.Cancel();
+                    else clock.Advance(TimeSpan.FromMinutes(1));
+                    Check(ct.IsCancellationRequested, cancelled
+                        ? "Caller cancellation did not reach the stalled body"
+                        : "Body timeout was restarted after headers instead of expiring at the dispatch deadline");
+                    try { await first.WaitAsync(TimeSpan.FromSeconds(10)); throw new Exception("Stalled response completed without cancellation"); }
+                    catch (OperationCanceledException ex)
+                    {
+                        Check(cancelled ? ex.InnerException is not TimeoutException : ex.InnerException is TimeoutException,
+                            "User cancellation and HTTP timeout were confused");
+                    }
+                    Check(body.Disposed, "Stalled response content leaked after cancellation");
                 }
-                Check(body.Disposed && (cancelled || clock.Elapsed < TimeSpan.FromMilliseconds(1350)),
-                    "Timeout was restarted after headers or a stalled body leaked");
+                finally { cancel.Cancel(); }
             });
+
+        await test("ADO pacing system timeout cancels and disposes a stalled body", async () =>
+        {
+            var body = new Body((_, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct));
+            using var handler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = body }));
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(500) };
+            using var cancel = new CancellationTokenSource();
+            var client = Client(http);
+            try { await client.GetTextAsync(Url, cancel.Token).WaitAsync(TimeSpan.FromSeconds(10)); throw new Exception("Stalled response completed"); }
+            catch (OperationCanceledException ex) { Check(ex.InnerException is TimeoutException, "HTTP timeout was not reported"); }
+            finally { cancel.Cancel(); }
+            Check(body.Disposed, "System timeout leaked response content");
+        });
 
         await test("ADO pacing keeps bounded streaming header-only timeout and once-only response disposal", async () =>
         {
@@ -318,6 +344,57 @@ static class AdoClientTests
             await client.GetAsync(Url);
             Check(sent == 3, "Cancellation dispatched or leaked the shared admission lock");
         });
+    }
+
+    sealed class TimeoutClock : TimeProvider
+    {
+        readonly object _gate = new();
+        readonly List<Timer> _timers = [];
+        TimeSpan _now;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new Timer(this, callback, state);
+            lock (_gate) _timers.Add(timer);
+            timer.Change(dueTime, period);
+            return timer;
+        }
+
+        public void Advance(TimeSpan elapsed)
+        {
+            Timer[] due;
+            lock (_gate)
+            {
+                _now += elapsed;
+                due = _timers.Where(timer => timer.Due <= _now).ToArray();
+                foreach (var timer in due) timer.Due = TimeSpan.MaxValue;
+            }
+            foreach (var timer in due) timer.Fire();
+        }
+
+        sealed class Timer(TimeoutClock clock, TimerCallback callback, object? state) : ITimer
+        {
+            public TimeSpan Due = TimeSpan.MaxValue;
+            bool _disposed;
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                Check(period == Timeout.InfiniteTimeSpan, "Timeout fixture only supports one-shot timers");
+                lock (clock._gate)
+                {
+                    if (_disposed) return false;
+                    Due = dueTime == Timeout.InfiniteTimeSpan ? TimeSpan.MaxValue : clock._now + dueTime;
+                    return true;
+                }
+            }
+
+            public void Fire() => callback(state);
+            public void Dispose()
+            {
+                lock (clock._gate) { _disposed = true; Due = TimeSpan.MaxValue; }
+            }
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
     }
 
     sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler

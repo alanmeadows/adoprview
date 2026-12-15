@@ -612,6 +612,10 @@ on 200/429/once-only writes, HTTP dates, extended deadlines, cancellation and
 fresh send guards. They assert the full injected minimum using Stopwatch, include
 slow synchronous send startup, and hold/stall buffered JSON/text bodies to verify
 header-time cooldowns, one headers-plus-body timeout, cancellation and disposal.
+The stalled-body deadline uses an injected manual timeout clock: headers consume
+40 minutes of a virtual hour, and the body must cancel at the original hour, not
+an hour after headers. Cancellation reason and disposal have separate assertions;
+real-time waits only bound hangs, not correctness.
 Streaming keeps its original header-only timeout. Production uses a 75 ms minimum;
 no tests contact ADO. `ordinary Approve` Edge cases also move a filtered PR from
 Needs Human to Waiting, then expand its title and click PoP while the full

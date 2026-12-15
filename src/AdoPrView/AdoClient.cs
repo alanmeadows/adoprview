@@ -67,6 +67,7 @@ public sealed class AdoClient
     readonly SemaphoreSlim _dispatch = new(1, 1);
     readonly object _paceGate = new();
     readonly TimeSpan _dispatchSpacing;
+    readonly TimeProvider _timeoutTime;
     long _nextDispatch;
     long _notBefore;
 
@@ -75,12 +76,14 @@ public sealed class AdoClient
         PooledConnectionLifetime = TimeSpan.FromMinutes(5), AutomaticDecompression = DecompressionMethods.All, AllowAutoRedirect = false,
     }) { Timeout = TimeSpan.FromSeconds(60) }, new TokenProvider().GetAsync, TimeSpan.FromMilliseconds(75)) { }
 
-    internal AdoClient(HttpClient http, Func<bool, Task<AuthenticationHeaderValue>> getToken, TimeSpan dispatchSpacing = default)
+    internal AdoClient(HttpClient http, Func<bool, Task<AuthenticationHeaderValue>> getToken, TimeSpan dispatchSpacing = default,
+        TimeProvider? timeoutTime = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(dispatchSpacing, TimeSpan.Zero);
         _http = http;
         _getToken = getToken;
         _dispatchSpacing = dispatchSpacing;
+        _timeoutTime = timeoutTime ?? TimeProvider.System;
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("AdoPrView/0.1");
     }
 
@@ -142,7 +145,7 @@ public sealed class AdoClient
     static long After(TimeSpan delay) => Stopwatch.GetTimestamp() + (long)Math.Ceiling(delay.TotalSeconds * Stopwatch.Frequency);
 
     async Task<HttpResponseMessage> DispatchAsync(HttpRequestMessage req, Func<bool>? beforeSend,
-        CancellationTokenSource timeout, CancellationToken ct)
+        CancellationTokenSource timeout, ITimer timeoutTimer, CancellationToken ct)
     {
         Task<HttpResponseMessage> response;
         await _dispatch.WaitAsync(ct);
@@ -159,7 +162,7 @@ public sealed class AdoClient
                     {
                         ct.ThrowIfCancellationRequested();
                         if (beforeSend is not null && !beforeSend()) throw new AdoRequestSkippedException();
-                        timeout.CancelAfter(_http.Timeout);
+                        timeoutTimer.Change(_http.Timeout, Timeout.InfiniteTimeSpan);
                         // Synchronous send startup can be slow. Space from its return, not an earlier wall-clock slot.
                         try { response = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token); }
                         finally { _nextDispatch = After(_dispatchSpacing); }
@@ -193,10 +196,12 @@ public sealed class AdoClient
                 using var req = build();
                 req.Headers.Authorization = await _getToken(attempt > 0).WaitAsync(ct);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                await using var timeoutTimer = _timeoutTime.CreateTimer(
+                    static state => ((CancellationTokenSource)state!).Cancel(), timeout, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 HttpResponseMessage? resp = null;
                 try
                 {
-                    resp = await DispatchAsync(req, beforeSend, timeout, ct);
+                    resp = await DispatchAsync(req, beforeSend, timeout, timeoutTimer, ct);
                     var retryAfter = resp.Headers.RetryAfter;
                     var delay = retryAfter?.Delta ?? retryAfter?.Date - DateTimeOffset.UtcNow;
                     if (delay is { } pause) DeferRequests(pause);
