@@ -67,7 +67,8 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
         try
         {
             InitScratch(trial);
-            var modules = await git.ExportTreeAsync(commit, source, token);
+            var tree = await git.ExportTreeAsync(commit, source, token);
+            var modules = tree.Modules;
             if (modules.Length == 0) return Unavailable("No tracked Go modules outside vendor or testdata.");
             if (modules.Length > 64 || modules.Sum(m => m.Length + 3) > 12_000)
                 return Unavailable("The tracked Go module inventory exceeds the validator limit.");
@@ -79,28 +80,21 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
                 if (metadata.ExitCode != 0) return Failure(metadata);
                 CheckReplacements(metadata.Output, source, Path.GetFullPath(dir, trial));
             }
-            var result = new MergeOrderCheck("passed", $"Go vet passed in all {modules.Length} tracked Go module(s).");
+            var result = new MergeOrderCheck("passed", $"Go vet passed in all {modules.Length} tracked Go module(s)." +
+                (tree.ExcludedSubmodules == 0 ? "" : $" Excluded {tree.ExcludedSubmodules} unrelated submodule(s); their content was not fetched or validated."));
             foreach (var dir in dirs)
             {
                 if (!_cgoEnabled)
                 {
                     // Discover files Go would include with cgo, without compiling anything or altering the vet environment.
                     var cgo = await _go.ListCgoPackagesAsync(trial, dir, token);
-                    if (cgo.ExitCode != 0 || cgo.Overflow)
-                    {
-                        var cgoFailure = Failure(cgo);
-                        if (cgoFailure.Status != "checkFailed") return cgoFailure;
-                        result = cgoFailure;
-                        continue;
-                    }
+                    if (cgo.ExitCode != 0 || cgo.Overflow) return Failure(cgo);
                     if (cgo.Text.Length != 0)
                         return Unavailable($"Installed Go has cgo disabled on {_go.Label}, but packages need cgo. Install the C compiler expected by Go on that host's PATH.");
                 }
                 var vet = await _go.RunAsync(trial, ["-C", dir, "vet", "./..."], token);
                 if (vet.ExitCode == 0 && !vet.Overflow) continue;
-                var failure = Failure(vet);
-                if (failure.Status != "checkFailed") return failure;
-                result = failure;
+                return Failure(vet);
             }
             return result;
         }

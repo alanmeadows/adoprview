@@ -63,9 +63,10 @@ amber.
 Needs Human highlights available human work; it is not a guarantee that the
 merge preview is current or complete, or that every policy is known or green.
 
-In **Needs Human**, choose **Analyze merge order** to find a locally verified
-order for visible PRs targeting one repository's default branch. The app
-labels verified rows without changing anything in Azure DevOps.
+In **Needs Human**, choose **Analyze merge order** to simulate an order for
+visible PRs targeting one repository's default branch. The app distinguishes
+Go-vetted steps from **Git only** steps when Go is unavailable, without changing
+anything in Azure DevOps.
 See [Merge-order analysis](docs/usage.md#merge-order-analysis) for the one-time
 opt-in and installed Go requirements.
 

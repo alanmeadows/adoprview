@@ -2226,7 +2226,7 @@ function renderDrawer() {
           <option value="noFastForward" ${st.mergeOrderFallbackStrategy === 'noFastForward' ? 'selected' : ''}>Assume no-fast-forward</option>
         </select></div>
       <label class="check"><input type="checkbox" id="mergeOrderAllowValidation" ${st.mergeOrderAllowValidation ? 'checked' : ''}/> Run Go vet on the configured host</label>
-      <p class="help">Uses installed Go on Windows or the WSL distro selected in Copilot Fix. It checks disposable copies of PR code targeting the repository's default branch. This is not a security sandbox; enable only for repositories you trust.</p>
+      <p class="help">Uses installed Go on Windows or the WSL distro selected in Copilot Fix. It checks disposable copies of PR code targeting the repository's default branch. If Go is unavailable or times out, cumulative Git simulations continue with Git only badges, not Go-vetted claims. This is not a security sandbox; enable only for repositories you trust.</p>
     </div>
     <div class="section">
       <h4>Copilot triage instructions</h4>

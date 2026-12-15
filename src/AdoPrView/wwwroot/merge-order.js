@@ -162,11 +162,18 @@ function mergeOrderSorted(rows) {
 
 function mergeOrderBadge(key) {
   const rank = S.lane === 'needsHuman' && mergeOrderRanks.get(key);
-  return rank ? `<span class="merge-order-rank" data-merge-rank>Merge order #${rank}</span>` : '';
+  return rank ? `<span class="merge-order-rank" data-merge-rank>${mergeOrderRankLabel(key, rank)}</span>` : '';
+}
+
+function mergeOrderRankLabel(key, rank) {
+  return `${MO.result?.rows?.some(r => r.key === key && r.status === 'gitOnly') ? 'Git only' : 'Merge order'} #${rank}`;
 }
 
 function mergeOrderTableStatus() {
   if (!mergeOrderRanks.size) return 'Row order stays fixed until Refresh (R)';
+  if (MO.result?.gitOnlyReason)
+    return MO.ranksApplied ? 'Git-only fallback order first; Go vet not verified for Git-only steps'
+      : 'Git-only fallback order; Go vet not verified; waiting to update the table';
   return MO.ranksApplied ? 'Verified merge order first; other rows stay fixed until Refresh (R)'
     : 'Merge order verified; waiting to update the table';
 }
@@ -196,7 +203,9 @@ function renderMergeOrder() {
       `${selected.nonDefault} target a non-default branch · ${selected.skipped} skipped (draft or missing verification) · ${rows.length - selected.total} in other repositories`
     : `${rows.length} Needs Human across ${scope.groups.size} repositories · ${scope.eligible.length} repositories with eligible PRs`;
   const status = $('#mergeOrderStatus');
-  const receipt = mergeOrderRanks.size ? (MO.ranksApplied ? 'Showing verified merge order. ' : 'Verified, waiting to update the table. ') : '';
+  const receipt = !mergeOrderRanks.size ? '' : MO.result?.gitOnlyReason
+    ? (MO.ranksApplied ? 'Showing Git-only fallback order. ' : 'Git-only fallback, waiting to update the table. ')
+    : (MO.ranksApplied ? 'Showing verified merge order. ' : 'Verified, waiting to update the table. ');
   const message = (receipt + MO.message) || mergeOrderBlocker(scope);
   if (status.textContent !== message) status.textContent = message;
   const reasons = $('#mergeOrderReasons');
@@ -208,7 +217,7 @@ function renderMergeOrder() {
     $('#mergeOrderReasonList').innerHTML = rows.map(r => {
       const strategy = r.strategy && `${r.assumed ? 'assumed ' : ''}${r.strategy === 'noFastForward' ? 'no-fast-forward' : r.strategy}`;
       const rank = mergeOrderRanks.get(r.key);
-      return `<li><b>!${esc(members.get(r.key) ?? r.key)}</b> ${rank ? `· Merge order #${rank} ` : ''}— ${esc(r.detail)}${strategy ? ` (${esc(strategy)})` : ''}</li>`;
+      return `<li><b>!${esc(members.get(r.key) ?? r.key)}</b> ${rank ? `· ${mergeOrderRankLabel(r.key, rank)} ` : ''}— ${esc(r.detail)}${strategy ? ` (${esc(strategy)})` : ''}</li>`;
     }).join('');
   }
 }
@@ -231,9 +240,15 @@ function mergeOrderProgress(p) {
     pinning: 'Pinning target and PR revisions…', preparing: 'Checking installed Go on the configured host…',
     fetching: 'Reading the pinned target into a disposable Git repository…',
     baseline: 'Checking the target baseline with Go vet…', planning: 'Planning candidate order…',
-    trial: `Checking cumulative step ${p.verified + 1} of ${p.total} · trial ${p.trials}…`,
-    verifying: `Rechecking pinned PR and target revisions · ${p.verified} initially verified…`,
+    gitOnly: 'Continuing with cumulative Git-only simulation…',
+    trial: p.gitOnlyReason
+      ? `Simulating cumulative Git-only step ${p.simulated + 1} of ${p.total} · trial ${p.trials}…`
+      : `Checking cumulative step ${p.simulated + 1} of ${p.total} · trial ${p.trials}…`,
+    verifying: p.gitOnlyReason
+      ? `Rechecking pinned PR and target revisions · ${p.simulated} cumulative steps simulated…`
+      : `Rechecking pinned PR and target revisions · ${p.verified} initially verified…`,
   })[p.stage] || 'Analysis in progress…';
+  if (p.gitOnlyReason) MO.message += ` Go vet not verified: ${p.gitOnlyReason}`;
   if (p.base) MO.message += ` Base ${p.base.slice(0, 12)}.`;
   renderMergeOrder();
 }
@@ -284,8 +299,12 @@ async function startMergeOrder() {
       result.order.forEach((k, i) => mergeOrderRanks.set(k, i + 1));
     const planner = ({ copilot: 'Copilot proposal', fallback: 'Deterministic fallback' })[result.planner];
     const total = group.prs.length;
+    const gitOnly = result.order.filter(k => result.rows?.some(r => r.key === k && r.status === 'gitOnly')).length;
+    const summary = result.gitOnlyReason
+      ? `${mergeOrderRanks.size - gitOnly} Go-vetted · ${gitOnly} Git only · ${total - mergeOrderRanks.size} unranked`
+      : `${mergeOrderRanks.size} of ${total} verified in this order · ${total - mergeOrderRanks.size} unranked`;
     MO.message = result.status === 'complete'
-      ? `${mergeOrderRanks.size} of ${total} verified in this order · ${total - mergeOrderRanks.size} unranked${planner ? ` · ${planner}` : ''}. ${result.detail}`
+      ? `${summary}${planner ? ` · ${planner}` : ''}. ${result.detail}`
       : result.detail;
     renderRows(true);
   } catch (e) {

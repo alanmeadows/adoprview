@@ -215,10 +215,18 @@ requirement and no warnings or waits are invented.
 The app checks the target by itself, then checks `go vet ./...` in every
 tracked Go module in each simulated cumulative merge. Modules are checked
 independently (`GOWORK=off`), except modules under `vendor` or `testdata`.
-Only the verified prefix moves to the top, with **Merge order #N** badges.
-**Step details** explains why other PRs were left unranked. A real check
-failure is different from a conflict, an unavailable toolchain or dependency,
-or a step that ran out of time. **Clear** restores the default order. A refresh
+Go-passed steps move to the top with **Merge order #N** badges. If Go preparation,
+the target baseline, or a cumulative step is unavailable or times out, analysis
+automatically continues with cumulative Git simulation only, without further
+Go calls. These steps show **Git only #N**, and the summary and **Step details**
+say **Go vet not verified** with the reason. Earlier Go-passed steps keep their
+distinct badges in the same order. Git-only steps do not establish that the code
+builds, passes Go vet, or meets Azure DevOps policies.
+
+A real Go failure on the target baseline still stops analysis. A PR already
+rejected by Go remains unranked after fallback; conflicts, changed submodule
+pins and unverified Git merges never earn ranks. **Step details** explains
+unranked rows. **Clear** restores the default order. A refresh
 with unchanged inputs keeps the order. The app removes ranks if eligible PRs,
 their revisions or strategies, or the default branch change or can no longer
 be verified. If that happens, refresh **Needs Human** and select **Analyze
@@ -246,12 +254,17 @@ for analysis.
 Go runs without the Git fetch credentials, your `GOFLAGS`, toolchain downloads,
 or remote dependency downloads. It uses installed Go's cgo default and finds
 compilers on that host's PATH. If cgo is disabled and a package needs it, even
-through a dependency used only by tests, the app reports validation unavailable
-instead of ranking a check that skips it.
+through a dependency used only by tests, the app reports Go validation unavailable
+and labels any subsequent successful Git simulations **Git only**, not Go-vetted.
 Go uses vendored dependencies or reads the
 default Go download cache (`~/go/pkg/mod/cache/download`) as a local file
 proxy, writing only to disposable Go caches. Uncached dependencies, external
-local replacements, symlinks and submodules can make validation unavailable.
+local replacements and symlinks can make validation unavailable. Submodules
+outside the discovered Go modules are excluded without fetching or extracting
+their content; successful step details show that exclusion. A submodule inside
+a checked module, or a local replacement into an excluded submodule, makes
+validation unavailable. PRs that change submodule pins relative to the
+cumulative tip remain explicitly unranked while unrelated PRs can continue.
 The app limits tracked tree size, module count and runtime, but this is **not
 a security sandbox** or a hard host memory or disk quota. Only enable it for
 repositories and installed tools you trust.

@@ -443,6 +443,121 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       }
     });
 
+    await t.test('Needs Human merge order labels Git-only fallback and preserves pending, freshness, and cancel guards', async () => {
+      const envelope = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
+      const [first, second] = envelope.data.prs.map(p => p.key);
+      const third = first.replace(/:1$/, ':3');
+      envelope.data.prs.push({ ...structuredClone(envelope.data.prs[0]), key: third, id: 3, sourceBranch: 'change-3',
+        currentSourceCommit: 'd'.repeat(40), mergeOrderSourceCommit: 'd'.repeat(40) });
+      await reset();
+      try {
+        await evaluate(`{
+          window.fallbackSettings=S.settings;window.fallbackRpc=window.MockHost.rpc;
+          window.fallbackSnapshot=${JSON.stringify(envelope.data)};
+          window.fallbackKeys=${JSON.stringify([first, second, third])};
+          window.fallbackRequests=[];
+          window.MockHost.rpc=(method,p)=>{
+            if(method==='cancelMergeOrder'){window.fallbackCancelled=p.runId;return Promise.resolve({cancelled:true});}
+            if(method!=='analyzeMergeOrder')return window.fallbackRpc(method,p);
+            window.fallbackRequests.push(p);
+            return new Promise(resolve=>window.fallbackReply=(mode,status='complete',base='a'.repeat(40))=>resolve({
+              runId:p.runId,status,base,planner:'fallback',gitOnlyReason:'fixture timeout',
+              detail:'Git-only fallback. Go vet not verified: fixture timeout.',
+              order:[window.fallbackKeys[1],window.fallbackKeys[0]],
+              rows:window.fallbackKeys.map((key,i)=>({key,status:i===2?'checkFailed':i===1&&mode==='mixed'?'passed':'gitOnly',
+                detail:i===2?'Known Go rejection':i===1&&mode==='mixed'?'Go vet passed':
+                  'Cumulative Git merge passed. Go vet not verified: fixture timeout.'}))
+            }));
+          };
+          onHostMessage({event:'settings',data:{...S.settings,mergeOrderAllowValidation:false,
+            fixBackend:'windows-native',mergeOrderFallbackStrategy:'squash',hidden:[],ignoreDrafts:false}});
+          onHostMessage({event:'snapshot',data:window.fallbackSnapshot});
+        }`);
+        await clickControl('[data-lane="needsHuman"]');
+        await clickControl('#mergeOrderToggle');
+        assert.equal(await evaluate('window.fallbackRequests.length'), 0, 'Fallback still requires validation consent');
+        await evaluate('S.settings.mergeOrderAllowValidation=true');
+        const start = () => clickControl('#mergeOrderToggle');
+        const statusText = () => evaluate(`document.querySelector('#mergeOrderStatus').textContent`);
+        for (const mode of ['gitOnly', 'mixed']) {
+          await start();
+          for (const stage of ['gitOnly', 'trial', 'verifying']) {
+            await evaluate(`onHostMessage({event:'mergeOrderProgress',data:{
+              runId:MO.run.id,stage:${JSON.stringify(stage)},verified:${mode === 'mixed' ? 1 : 0},simulated:2,total:3,trials:2,
+              base:'a'.repeat(40),gitOnlyReason:'fixture timeout'}})`);
+            assert.match(await statusText(), /Go vet not verified: fixture timeout/);
+            assert.doesNotMatch(await statusText(), /initially verified/);
+            if (stage === 'trial') assert.match(await statusText(), /Git-only step 3 of 3/);
+            if (stage === 'verifying') assert.match(await statusText(), /2 cumulative steps simulated/);
+          }
+          const action = `[data-key="${first}"] .c-pr`;
+          const beforeReply = await mergeRows();
+          const held = await elementPoint(action);
+          await move(held.x, held.y);
+          await evaluate(`window.fallbackReply(${JSON.stringify(mode)})`);
+          await frame();
+          assert.deepEqual(await mergeRows(), beforeReply, 'Fallback must defer table changes while a row action is held');
+          assert.match(await statusText(), /Git-only fallback, waiting to update the table/);
+          assert.doesNotMatch(await statusText(), /Showing verified|of 3 verified/);
+          assert.match(await evaluate(`document.querySelector('#statusline').textContent`),
+            /Git-only fallback order; Go vet not verified; waiting/);
+          await move(10, 10); await frame();
+          assert.deepEqual(await mergeRows(), [
+            [second, mode === 'mixed' ? 'Merge order #1' : 'Git only #1'], [first, 'Git only #2'], [third, ''],
+          ]);
+          assert.match(await statusText(), new RegExp(`${mode === 'mixed' ? 1 : 0} Go-vetted · ${mode === 'mixed' ? 1 : 2} Git only · 1 unranked`));
+          assert.match(await statusText(), /Go vet not verified: fixture timeout/);
+          assert.match(await evaluate(`document.querySelector('#statusline').textContent`),
+            /Git-only fallback order first; Go vet not verified/);
+          await clickControl('#mergeOrderReasons summary');
+          const details = await evaluate(`document.querySelector('#mergeOrderReasonList').textContent`);
+          assert.match(details, /Git only #2.*Go vet not verified: fixture timeout/);
+          assert.match(details, /Known Go rejection/);
+          assert.doesNotMatch(details, /#3/);
+          await evaluate(`onHostMessage({event:'snapshot',data:window.fallbackSnapshot})`);
+          await frame();
+          assert.equal(await evaluate('mergeOrderRanks.size'), 2, 'An unchanged refresh retains same-run fallback ranks');
+          await evaluate(`onHostMessage({event:'snapshot',data:{...window.fallbackSnapshot,
+            prs:window.fallbackSnapshot.prs.map((p,i)=>i===0?{...p,currentSourceCommit:'e'.repeat(40)}:p)}})`);
+          assert.equal(await evaluate('mergeOrderRanks.size'), 0, 'A changed source clears Git-only and mixed ranks');
+          await evaluate(`onHostMessage({event:'snapshot',data:window.fallbackSnapshot})`);
+          assert.equal(await evaluate('mergeOrderRanks.size'), 0, 'Discarded fallback ranks must not resurrect');
+
+          for (const change of [
+            `defaultBranches:{}`,
+            `prs:window.fallbackSnapshot.prs.map((p,i)=>i===0?{...p,currentSourceCommit:null}:p)`,
+            `prs:window.fallbackSnapshot.prs.map(p=>({...p,currentTargetCommit:'e'.repeat(40),currentTargetRead:4}))`,
+            `prs:window.fallbackSnapshot.prs.filter((_,i)=>i!==2)`,
+            `error:'Synthetic refresh failure'`,
+          ]) {
+            await start();
+            await evaluate(`onHostMessage({event:'snapshot',data:{...window.fallbackSnapshot,${change}}});
+              window.fallbackReply(${JSON.stringify(mode)})`);
+            await frame();
+            assert.equal(await evaluate('mergeOrderRanks.size'), 0, `Fallback freshness guard: ${change}`);
+            await evaluate(`onHostMessage({event:'snapshot',data:window.fallbackSnapshot})`);
+          }
+          await start();
+          await evaluate(`window.fallbackReply(${JSON.stringify(mode)},'complete',null)`);
+          await frame();
+          assert.equal(await evaluate('mergeOrderRanks.size'), 0, 'Git-only ranks still require a pinned native base');
+          await start();
+          await evaluate(`window.fallbackReply(${JSON.stringify(mode)},'stale')`);
+          await frame();
+          assert.equal(await evaluate('mergeOrderRanks.size'), 0, 'A stale fallback result cannot publish ranks');
+          await start();
+          await clickControl('#mergeOrderStop');
+          assert.equal(await evaluate('window.fallbackCancelled===window.fallbackRequests.at(-1).runId'), true);
+          await evaluate(`window.fallbackReply(${JSON.stringify(mode)})`);
+          await frame();
+          assert.equal(await evaluate('mergeOrderRanks.size'), 0, 'Late Git-only results after Cancel are ignored');
+        }
+      } finally {
+        await evaluate(`window.MockHost.rpc=window.fallbackRpc;clearMergeOrder();MO.open=false;S.settings=window.fallbackSettings;`);
+        await reset();
+      }
+    });
+
     await t.test('Needs Human merge order invalidates stacked source reads without confusing forks or cached evidence', async () => {
       const envelope = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
       const member = envelope.data.prs[0], sibling = envelope.data.prs[1];
