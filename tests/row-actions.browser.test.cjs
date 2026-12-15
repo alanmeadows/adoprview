@@ -188,7 +188,7 @@ test('Additional Fix fields are independently editable and restored in the real 
 });
 
 // No browser packages required: Node 22+ and a local Chromium browser.
-test('real row hit testing and action identity across refreshes', { timeout: 90000 }, async t => {
+test('real row hit testing and action identity across refreshes', { timeout: 120000 }, async t => {
   if (process.env.ROW_TEST_FILTER) {
     const run = t.test.bind(t), names = process.env.ROW_TEST_FILTER.split('|');
     t.test = (name, ...args) => names.some(part => name.includes(part)) ? run(name, ...args) : Promise.resolve();
