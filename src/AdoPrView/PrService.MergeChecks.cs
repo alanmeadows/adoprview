@@ -55,7 +55,8 @@ public sealed partial class PrService
     static Gate MergeGate(PrView pr)
     {
         var freshness = PreviewFreshness(pr);
-        var retry = pr.MergeRecheckRetryEligible
+        var automatic = (pr.IsMine || pr.IsWatched) && pr.MergeRecheckRetryEligible;
+        var retry = automatic
             ? pr.MergeRecheckRetryAt == default ? "A merge re-check is scheduled."
                 : $"Next automatic attempt on a refresh at or after {pr.MergeRecheckRetryAt:u}."
             : "Use Re-check merge to request a new preview.";
@@ -63,7 +64,7 @@ public sealed partial class PrService
             ? new("warn", "Check error")
             : pr.MergeRecheckAwaitingEvidence
                 ? new("na", "Waiting for ADO", $"ADO accepted the request; waiting for an updated merge result. {retry}")
-                : new("warn", pr.MergeRecheckRetryEligible ? "Retry scheduled" : "Unverified",
+                : new("warn", automatic ? "Retry scheduled" : "Unverified",
                     $"The current source and target revisions have not been verified by ADO. {retry}");
         Gate gate = pr.MergeStatus switch
         {
@@ -156,8 +157,7 @@ public sealed partial class PrService
         pr.MergeRecheckPending = pr.MergeStatus == "queued";
         pr.MergeRecheckFailure = check.Error;
         pr.MergeRecheckRetryAt = check.NextAttempt;
-        pr.MergeRecheckRetryEligible = Monitored(pr) && (pr.IsMine || pr.IsWatched) &&
-            CanAutomaticallyRecheck(pr) && NeedsAutomaticCheck(pr, check);
+        pr.MergeRecheckRetryEligible = Monitored(pr) && CanAutomaticallyRecheck(pr) && NeedsAutomaticCheck(pr, check);
         SetMergeRecheckError(pr);
     }
 
