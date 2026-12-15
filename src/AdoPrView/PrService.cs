@@ -52,7 +52,7 @@ public sealed partial class PrService
         {
             pr.IsIgnoredDraft = _store.Current.IgnoreDrafts && pr.IsDraft;
             var watchFlipped = pr.IsWatched != wasWatched.Contains(pr);
-            if (watchFlipped) SetMergeRecheckError(pr);
+            if (watchFlipped) ApplyMergeCheckState(pr, freshObservation: false);
             // Views that failed to load keep their fallback lane until enrichment succeeds.
             if (pr.IsIgnoredDraft || watchFlipped && pr.Error is null) Classify(pr);
         }

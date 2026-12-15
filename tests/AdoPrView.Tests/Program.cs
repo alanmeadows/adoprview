@@ -121,8 +121,8 @@ await Test("merge classifier retains stale warning without hiding human-only act
     pr.LastMergeTargetCommit = new string('c', 40);
     pr.Policies.Add(Policy("pop", "rejected"));
     PrService.Classify(pr);
-    Check(pr.Lane == Lane.NeedsHuman && pr.Waiting.Count == 0 && pr.Gates["merge"].Label == "Previous result" &&
-        pr.Gates["merge"].State == "na" && pr.HumanActions.Count == 2, "Earlier preview was treated as clean or running");
+    Check(pr.Lane == Lane.NeedsHuman && pr.Waiting.Count == 0 && pr.Gates["merge"].Label == "Unverified" &&
+        pr.Gates["merge"].State == "warn" && pr.HumanActions.Count == 2, "Earlier preview was treated as clean or running");
     return Task.CompletedTask;
 });
 

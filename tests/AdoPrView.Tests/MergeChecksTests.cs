@@ -180,7 +180,7 @@ static class MergeChecksTests
             Check(f.Patches.SequenceEqual([p.Key]), "Cadence did not send exactly one selected restart");
             Check(f.View(p).MergeRecheckPending && f.View(p).Gates["merge"].State == "pending", "Accepted restart not visible");
             Check(f.Service.Current.MergeCheckStatus!.Contains("1 PR with accepted requests"), "Accepted count missing");
-            Check(snapshots.First(s => !s.Refreshing).Prs.Single().Gates["merge"].Label == "Previous result",
+            Check(snapshots.First(s => !s.Refreshing).Prs.Single().Gates["merge"].Label == "Retry scheduled",
                 "The dashboard did not publish the older result before re-checking");
             await f.Service.RefreshAsync();
             Check(f.Patches.Count == 1, "Queued computation restarted");
@@ -191,14 +191,14 @@ static class MergeChecksTests
             Check(f.View(p).MergeRecheckRequestedAt is not null, "Last request evidence was lost");
         });
 
-        await test("missing merge preview commit is Unverified even when both refs are known", async () =>
+        await test("missing merge preview commit recovers when both current refs are known", async () =>
         {
             using var f = new Fixture();
             var p = f.Add(); p.Preview = null;
             f.ReturnQueued = false;
             await f.Service.RefreshAsync();
             Check(f.Patches.SequenceEqual([p.Key]), "Missing preview target did not restart");
-            Check(f.View(p).Gates["merge"].Label == "Unverified", "Missing pin was not distinguished from a known older preview");
+            Check(f.View(p).Gates["merge"].Label == "Waiting for ADO", "Missing preview did not expose recovery status");
         });
 
         await test("merge trigger followed by authoritative succeeded GET publishes Clean without waiting for another refresh", async () =>
@@ -228,7 +228,7 @@ static class MergeChecksTests
             {
                 await f.ReadBackEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
                 var dashboard = snapshots.First(s => !s.Refreshing);
-                Check(!dashboard.Prs.Single().MergeRecheckAwaitingEvidence && dashboard.Prs.Single().Gates["merge"].Label == "Previous result",
+                Check(!dashboard.Prs.Single().MergeRecheckAwaitingEvidence && dashboard.Prs.Single().Gates["merge"].Label == "Retry scheduled",
                     "Initial snapshot was delayed or mutated after publication");
                 Check(f.View(p).MergeRecheckAwaitingEvidence && !f.View(p).MergeRecheckPending &&
                     f.Service.Current.MergeCheckStatus!.Contains("1 PR with accepted requests, 1 awaiting ADO evidence, 0 queued by ADO"),
@@ -236,7 +236,7 @@ static class MergeChecksTests
             }
             finally { f.HoldReadBack.TrySetResult(); await refresh; }
             Check(f.Patches.SequenceEqual([p.Key]) && f.View(p).MergeRecheckAwaitingEvidence &&
-                f.View(p).Gates["merge"].Label == "Previous result", "Unchanged PATCH/read-back invented a new evaluation");
+                f.View(p).Gates["merge"].Label == "Waiting for ADO", "Unchanged PATCH/read-back invented a new evaluation");
             Check(!(await f.Service.RestartMergeAsync(p.Key)).Requested && f.Patches.Count == 1,
                 "Manual request duplicated a recently accepted write with no read-back evidence");
         });
@@ -253,7 +253,7 @@ static class MergeChecksTests
                 f.Heads[pr.Repo] = new string('c', 40);
             };
             await f.Service.RefreshAsync();
-            Check(f.View(p).Gates["merge"].Label == "Previous result" && !f.View(p).MergeRecheckAwaitingEvidence,
+            Check(f.View(p).Gates["merge"].Label == "Retry scheduled" && !f.View(p).MergeRecheckAwaitingEvidence,
                 "ADO completed an evaluation, but it no longer matched the current target");
             await f.Service.RefreshAsync();
             Check(f.Patches.SequenceEqual([p.Key, p.Key]) && f.View(p).MergeRecheckPending,
@@ -309,16 +309,16 @@ static class MergeChecksTests
             await f.Service.RefreshAsync();
             Check(f.Patches.Count == 1 && f.View(p).MergeRecheckRequestedAt == f.Clock.GetUtcNow() &&
                 f.View(p).MergeRecheckError is null && f.View(p).MergeCheckError!.Contains("ADO accepted") &&
-                f.View(p).Gates["merge"].Label == "Unverified" && f.Service.Current.MergeCheckStatus!.Contains("1 PR with accepted requests"),
+                f.View(p).Gates["merge"].Label == "Check error" && f.Service.Current.MergeCheckStatus!.Contains("1 PR with accepted requests"),
                 "Failed post-trigger read became a failed trigger or a clean preview");
             f.FailPrs.Clear(); f.BeforePrRead = null; p.Status = "active";
             f.Clock.Advance(TimeSpan.FromSeconds(120));
             await f.Service.RefreshAsync();
-            Check(f.Patches.Count == 1 && f.View(p).MergeCheckError is null && f.View(p).Gates["merge"].Label == "Previous result",
+            Check(f.Patches.Count == 1 && f.View(p).MergeCheckError is null && f.View(p).Gates["merge"].Label == "Waiting for ADO",
                 "Read-back recovery eagerly duplicated an accepted trigger");
             f.Clock.Advance(TimeSpan.FromMinutes(8));
             await f.Service.RefreshAsync();
-            Check(f.Patches.Count == 2 && f.View(p).Gates["merge"].Label == "Previous result", "Accepted trigger did not retain retry cadence");
+            Check(f.Patches.Count == 2 && f.View(p).Gates["merge"].Label == "Waiting for ADO", "Accepted trigger did not retain retry cadence");
         });
 
         foreach (var missing in new[] { false, true })
@@ -329,7 +329,7 @@ static class MergeChecksTests
                 f.HeadFailure = missing ? HttpStatusCode.OK : HttpStatusCode.Forbidden;
                 await f.Service.RefreshAsync();
                 Check(f.Patches.Count == 0 && f.View(p).MergeCheckError is not null, "Unverified target silently accepted");
-                Check(f.View(p).Gates["merge"].Label == "Unverified" && f.Service.Current.MergeCheckStatus!.Contains("1 with re-check/ref errors"), "Target error not visible");
+                Check(f.View(p).Gates["merge"].Label == "Check error" && f.Service.Current.MergeCheckStatus!.Contains("1 with re-check/ref errors"), "Target error not visible");
                 f.HeadFailure = null;
                 f.Clock.Advance(TimeSpan.FromSeconds(120));
                 await f.Service.RefreshAsync();
@@ -361,7 +361,7 @@ static class MergeChecksTests
             f.ReturnQueued = false;
             await f.Service.RefreshAsync(forceMergeCheck: true);
             Check(f.Patches.SequenceEqual([conflict.Key, peer.Key]), "A stale conflict was not prioritized or a current conflict was restarted");
-            Check(f.View(conflict).Gates["merge"].Label == "Earlier conflict" && f.View(conflict).Blockers.Count == 0 &&
+            Check(f.View(conflict).Gates["merge"].Label == "Waiting for ADO" && f.View(conflict).Blockers.Count == 0 &&
                 f.View(conflict).HumanActions.Contains("autocomplete") && f.View(conflict).MergeRecheckAwaitingEvidence,
                 "Earlier source-only conflict was shown as a blocker, clean or queued");
             Check(f.View(latest).Gates["merge"].Label == "Conflicts" && f.View(latest).Lane == Lane.Blocked,
@@ -374,8 +374,8 @@ static class MergeChecksTests
                 f.Clock.Advance(TimeSpan.FromHours(1));
                 await f.Service.RefreshAsync(forceMergeCheck: true);
             }
-            Check(f.Patches.Count(k => k == conflict.Key) == 2 && !f.Patches.Contains(latest.Key),
-                "Stale retry budget or current conflict exclusion was not respected");
+            Check(f.Patches.Count(k => k == conflict.Key) == 4 && !f.Patches.Contains(latest.Key),
+                "Spaced stale recovery or current conflict exclusion was not respected");
             f.Complete(conflict); conflict.MergeStatus = "conflicts";
             await f.Service.RefreshAsync();
             Check(f.View(conflict).Gates["merge"].Label == "Conflicts" && !f.View(conflict).MergeRecheckAwaitingEvidence,
@@ -388,8 +388,8 @@ static class MergeChecksTests
             var p = f.Add(); p.MergeStatus = "conflicts"; p.SourcePreview = null;
             f.Policies.Add(JsonNode.Parse("""{"evaluationId":"ci","status":"rejected","configuration":{"isBlocking":true,"type":{"id":"0609b952-1397-4640-95ec-e00a01b2c241","displayName":"Build"}}}"""));
             await f.Service.RefreshAsync(forceMergeCheck: true);
-            Check(f.View(p).Gates["merge"].Label == "Unverified" && f.View(p).Lane == Lane.Blocked &&
-                f.View(p).Blockers.Count == 1 && f.View(p).Blockers[0].StartsWith("Build failed:") && f.Patches.Count == 0,
+            Check(f.View(p).Gates["merge"].Label == "Queued" && f.View(p).Lane == Lane.Blocked &&
+                f.View(p).Blockers.Count == 1 && f.View(p).Blockers[0].StartsWith("Build failed:") && f.Patches.Count == 1,
                 "Unverified conflict either became a blocker or hid the real build failure");
         });
 
@@ -404,17 +404,17 @@ static class MergeChecksTests
             await bridge.PushSnapshotAsync(f.Service.Current);
             Check(JsonNode.Parse(message!)?["data"]?["prs"]?[0]?["isFork"]?.GetValue<bool>() == true,
                 "The dashboard did not identify a fork source");
-            Check(f.Patches.SequenceEqual([p.Key]) && f.View(p).Gates["merge"].Label == "Earlier conflict",
+            Check(f.Patches.SequenceEqual([p.Key]) && f.View(p).Gates["merge"].Label == "Waiting for ADO",
                 "The fork source commit was ignored or read from the target repo");
             f.DenyFork = true;
             f.Clock.Advance(TimeSpan.FromMinutes(10));
             await f.Service.RefreshAsync();
-            Check(f.Patches.Count == 1 && f.View(p).Gates["merge"].Label == "Unverified" &&
+            Check(f.Patches.Count == 1 && f.View(p).Gates["merge"].Label == "Check error" &&
                 f.View(p).MergeCheckError!.Contains("Cannot verify merge source"),
                 "Unreadable fork source allowed a current blocker or an automatic retry");
         });
 
-        await test("a failed restart followed by conflicts retains diagnostics but pauses every automatic retry", async () =>
+        await test("a current conflict supersedes a failed stale restart and stops automatic retries", async () =>
         {
             using var f = new Fixture();
             var p = f.Add(); p.Preview = Fixture.New;
@@ -428,8 +428,7 @@ static class MergeChecksTests
             var view = f.View(p);
             Check(f.Patches.SequenceEqual([p.Key]) && !view.MergeRecheckPending && view.Gates["merge"].Label == "Conflicts",
                 "Conflict kept an automatic retry alive or was shown as checking");
-            Check(view.MergeRecheckError!.Contains("503") && view.MergeRecheckError.Contains("paused") &&
-                !view.MergeRecheckError.Contains("Retrying"), "Genuine error was erased or still promises automatic retries during conflicts");
+            Check(view.MergeRecheckError is null, "Superseded restart error survived a verified current conflict");
         });
 
         await test("conflicts replace an accepted stale result but a deliberate manual recheck remains available", async () =>
@@ -437,7 +436,7 @@ static class MergeChecksTests
             using var f = new Fixture();
             var p = f.Add(); p.Preview = Fixture.New; f.ReturnQueued = false;
             await f.Service.RefreshAsync();
-            Check(!f.View(p).MergeRecheckPending && f.View(p).Gates["merge"].Label == "Previous result", "Accepted stale result invented pending state");
+            Check(!f.View(p).MergeRecheckPending && f.View(p).Gates["merge"].Label == "Waiting for ADO", "Accepted stale result invented pending state");
             f.Complete(p); p.MergeStatus = "conflicts";
             await f.Service.RefreshOneAsync(p.Key);
             await f.Service.RefreshAsync(forceMergeCheck: true);
@@ -558,7 +557,7 @@ static class MergeChecksTests
             await f.Service.RefreshAsync();
             Check(f.Patches.SequenceEqual([p.Key]), "Write had an automatic HTTP retry");
             Check(f.View(p).MergeRecheckError!.Contains("503") && !f.View(p).MergeRecheckPending, "Failure swallowed or reported as queued");
-            Check(f.View(p).Gates["merge"].Label == "Previous result" && f.Service.Current.MergeCheckStatus!.Contains("0 PRs with accepted requests"), "Failure feedback incorrect");
+            Check(f.View(p).Gates["merge"].Label == "Check error" && f.Service.Current.MergeCheckStatus!.Contains("0 PRs with accepted requests"), "Failure feedback incorrect");
             await f.Service.RefreshAsync();
             Check(f.Patches.Count == 1, "Retry backoff ignored");
             f.PatchFailure = null;
@@ -682,25 +681,25 @@ static class MergeChecksTests
                 });
             await f.Service.RefreshAsync();
             Check(!f.View(p).MergeRecheckPending && f.View(p).Lane == Lane.NeedsHuman &&
-                f.View(p).Gates["merge"].Label == "Previous result", "Initial accepted stale result hid human attention");
+                f.View(p).Gates["merge"].Label == "Waiting for ADO", "Initial accepted stale result hid human attention");
             for (var minutes = 2; minutes <= 40; minutes += 2)
             {
                 f.Clock.Advance(TimeSpan.FromSeconds(120));
                 await f.Service.RefreshAsync();
                 var view = f.View(p);
-                Check(f.Patches.Count == Math.Min(2, 1 + minutes / 10), "Stale retries exceeded their cadence or bound");
+                Check(f.Patches.Count == (minutes < 10 ? 1 : minutes < 40 ? 2 : 3), "Stale retries ignored fast or slow cadence");
                 Check(!view.MergeRecheckPending && view.MergeRecheckAwaitingEvidence && view.Gates["merge"].State == "na" &&
-                    view.Gates["merge"].Label == "Previous result" && view.MergeRecheckError is null,
+                    view.Gates["merge"].Label == "Waiting for ADO" && view.MergeRecheckError is null,
                     "Repeated stale responses invented pending work or trigger failures");
                 Check(view.Lane == Lane.NeedsHuman && view.Waiting.Count == 0 && view.Blockers.Count == 0 &&
                     view.HumanActions.Order().SequenceEqual(new[] { "autocomplete", "pop" }), "Stale bookkeeping hid human-only requirements");
                 Check(f.Service.Current.MergeCheckStatus!.Contains("0 queued"), "Status summary invented running work");
             }
             var requestedAt = f.View(p).MergeRecheckRequestedAt;
-            Check(requestedAt == f.Clock.GetUtcNow().AddMinutes(-30), "Successful retry request timestamp was not retained");
+            Check(requestedAt == f.Clock.GetUtcNow(), "Successful slow retry request timestamp was not retained");
             f.Complete(p);
             await f.Service.RefreshAsync();
-            Check(f.Patches.Count == 2 && !f.View(p).MergeRecheckPending && !f.View(p).MergeRecheckAwaitingEvidence &&
+            Check(f.Patches.Count == 3 && !f.View(p).MergeRecheckPending && !f.View(p).MergeRecheckAwaitingEvidence &&
                 f.View(p).MergeRecheckError is null && f.View(p).Gates["merge"].Label == "Clean" &&
                 f.View(p).MergeRecheckRequestedAt == requestedAt, "Late fresh result did not clear the warning or retain request evidence");
         });
@@ -767,9 +766,9 @@ static class MergeChecksTests
                 "Verified late result did not clear only the expired-preview warning");
         });
 
-        foreach (var (status, label) in new[] { ("failure", "Failed"), ("rejectedByPolicy", "Rejected"), ("conflicts", "Conflicts") })
+        foreach (var (status, label) in new[] { ("failure", "Failed"), ("rejectedByPolicy", "Rejected"), ("conflicts", "Conflicts"), ("succeeded", "Clean") })
             foreach (var restartFailed in new[] { false, true })
-                await test($"verified terminal merge {status} retains only genuine restart error={restartFailed}", async () =>
+                await test($"verified terminal merge {status} supersedes restart error={restartFailed}", async () =>
                 {
                     using var f = new Fixture();
                     var p = f.Add(); p.Preview = Fixture.New; f.ReturnQueued = false;
@@ -782,20 +781,18 @@ static class MergeChecksTests
                     var requestedAt = f.View(p).MergeRecheckRequestedAt;
                     await f.Service.RefreshOneAsync(p.Key);
                     var view = f.View(p);
-                    Check(!view.MergeRecheckPending && view.Lane == Lane.Blocked &&
+                    Check(!view.MergeRecheckPending && view.Lane == (status == "succeeded" ? Lane.NeedsHuman : Lane.Blocked) &&
                         view.Gates["merge"].Label == label, "Verified terminal result lost its actual merge state");
                     Check(view.MergeRecheckError is null || !view.MergeRecheckError.Contains("current target"),
                         "Verified terminal result retained the expired preview warning");
-                    Check(restartFailed ? view.MergeRecheckError?.Contains("503") == true : view.MergeRecheckError is null,
-                        "Timeout cleanup erased a transport error or retained a timeout-only error");
+                    Check(view.MergeRecheckError is null, "Superseded restart error survived current terminal evidence");
                     Check(view.MergeRecheckRequestedAt == requestedAt, "Terminal cleanup lost request evidence");
                     await f.Service.RefreshAsync();
-                    Check(f.Patches.Count == 2 && f.Service.Current.MergeCheckStatus!.Contains(
-                        $"{(restartFailed ? 1 : 0)} with re-check/ref errors"),
+                    Check(f.Patches.Count == 2 && f.Service.Current.MergeCheckStatus!.Contains("0 with re-check/ref errors"),
                         "Terminal cleanup retained a false summary error or duplicated a retry");
                 });
 
-        await test("merge attempt limit includes transport failures for the same revisions", async () =>
+        await test("merge slow recovery includes transport failures for the same revisions", async () =>
         {
             using var f = new Fixture();
             var p = f.Add(); p.Preview = Fixture.New; f.ReturnQueued = false;
@@ -806,26 +803,25 @@ static class MergeChecksTests
             f.PatchFailure = null;
             f.Clock.Advance(TimeSpan.FromHours(1));
             await f.Service.RefreshAsync();
-            Check(f.Patches.Count == 2 && f.View(p).MergeRecheckError!.Contains("Use Re-check merge") &&
-                f.View(p).Gates["merge"].Label == "Previous result" && f.View(p).Lane == Lane.NeedsHuman,
-                "Exhaustion restarted automatically, hid the old result or lost the manual path");
-            f.Heads[p.Repo] = Fixture.New;
-            p.Preview = Fixture.Old;
+            Check(f.Patches.Count == 3 && f.View(p).MergeRecheckError is null &&
+                f.View(p).Gates["merge"].Label == "Waiting for ADO" && f.View(p).Lane == Lane.NeedsHuman,
+                "Slow recovery failed or hid human work");
+            f.Heads[p.Repo] = new string('c', 40);
             await f.Service.RefreshAsync();
-            Check(f.Patches.Count == 3, "A new target revision did not get a fresh retry budget");
+            Check(f.Patches.Count == 3, "Target churn bypassed an unanswered accepted request's cooldown");
         });
 
         foreach (var manualRejected in new[] { false, true })
-            await test($"manual merge re-check with unknown heads preserves exhausted automatic budget, rejected={manualRejected}", async () =>
+            await test($"manual merge re-check with unknown heads preserves slow recovery cadence, rejected={manualRejected}", async () =>
             {
                 using var f = new Fixture();
                 var p = f.Add(); p.Preview = Fixture.New; f.ReturnQueued = false;
                 await f.Service.RefreshAsync();
                 f.Clock.Advance(TimeSpan.FromMinutes(10));
                 await f.Service.RefreshAsync();
-                Check(f.Patches.Count == 2 && f.View(p).MergeRecheckLimitReached, "Automatic budget was not exhausted");
+                Check(f.Patches.Count == 2 && f.View(p).MergeRecheckRetryAt == f.Clock.GetUtcNow().AddMinutes(30), "Slow recovery was not scheduled");
 
-                f.Clock.Advance(TimeSpan.FromMinutes(10));
+                f.Clock.Advance(TimeSpan.FromMinutes(30));
                 f.HeadFailure = HttpStatusCode.Forbidden;
                 if (manualRejected) f.PatchFailure = HttpStatusCode.Forbidden;
                 try
@@ -842,24 +838,138 @@ static class MergeChecksTests
 
                 f.HeadFailure = null; f.PatchFailure = null;
                 await f.Service.RefreshOneAsync(p.Key);
-                Check(f.View(p).MergeRecheckLimitReached, "Recovering the same heads erased the exhausted budget");
+                Check(f.View(p).MergeRecheckRetryAt == f.Clock.GetUtcNow().AddMinutes(30), "Recovering the same heads erased slow recovery cadence");
                 for (var i = 0; i < 2; i++)
                 {
                     f.Clock.Advance(TimeSpan.FromMinutes(10));
                     await f.Service.RefreshAsync();
-                    Check(f.Patches.Count == 3, "Unknown manual heads replenished automatic attempts for unchanged revisions");
+                    Check(f.Patches.Count == 3, "Unknown manual heads accelerated automatic attempts for unchanged revisions");
                 }
 
                 p.Source = Fixture.New;
-                await f.Service.RefreshAsync();
-                Check(f.Patches.Count == 4 && !f.View(p).MergeRecheckLimitReached, "A verified new source did not receive a fresh budget");
                 f.Clock.Advance(TimeSpan.FromMinutes(10));
                 await f.Service.RefreshAsync();
-                Check(f.Patches.Count == 5 && f.View(p).MergeRecheckLimitReached, "New revisions did not retain the two-attempt bound");
+                Check(f.Patches.Count == 4 && f.View(p).MergeRecheckRetryAt == f.Clock.GetUtcNow().AddMinutes(10), "A verified new source did not receive fast recovery");
+                f.Clock.Advance(TimeSpan.FromMinutes(10));
+                await f.Service.RefreshAsync();
+                Check(f.Patches.Count == 5 && f.View(p).MergeRecheckRetryAt == f.Clock.GetUtcNow().AddMinutes(30), "New revisions did not enter slow recovery");
                 f.Clock.Advance(TimeSpan.FromMinutes(10));
                 await f.Service.RefreshAsync();
                 Check(f.Patches.Count == 5, "New revision budget was exceeded");
             });
+
+        foreach (var original in new[] { "succeeded", "conflicts" })
+        foreach (var missingPreview in new[] { false, true })
+            await test($"merge recurring recovery reads between requests and converges from {original}, missing={missingPreview}", async () =>
+            {
+                using var f = new Fixture { ReturnQueued = false };
+                var p = f.Add();
+                p.MergeStatus = original;
+                p.Preview = missingPreview ? null : Fixture.New;
+                await f.Service.RefreshAsync();
+                Check(f.Patches.Count == 1 && f.Reads(p) == 3, "First restart did not preflight and read back immediately");
+                for (var minute = 2; minute <= 70; minute += 2)
+                {
+                    var reads = f.Reads(p);
+                    var patches = f.Patches.Count;
+                    f.Clock.Advance(TimeSpan.FromMinutes(2));
+                    await f.Service.RefreshAsync();
+                    var expected = minute < 10 ? 1 : minute < 40 ? 2 : minute < 70 ? 3 : 4;
+                    Check(f.Patches.Count == expected && f.Reads(p) - reads == (expected > patches ? 3 : 1),
+                        $"At minute {minute}, lost periodic reads or immediate readback, or violated cooldown");
+                    Check(f.View(p).Gates["merge"].Label == "Waiting for ADO" &&
+                        !f.View(p).Gates["merge"].Detail!.Contains("earlier", StringComparison.OrdinalIgnoreCase),
+                        "Unchanged ADO evidence produced confusing older-result prose");
+                }
+                f.ReturnQueued = true;
+                f.Clock.Advance(TimeSpan.FromMinutes(30));
+                await f.Service.RefreshAsync();
+                Check(f.Patches.Count == 5 && f.View(p).Gates["merge"].Label == "Queued", "Slow retry did not consume actual queued evidence");
+                for (var i = 0; i < 3; i++)
+                {
+                    var reads = f.Reads(p);
+                    f.Clock.Advance(TimeSpan.FromMinutes(30));
+                    await f.Service.RefreshAsync();
+                    Check(f.Patches.Count == 5 && f.Reads(p) == reads + 1, "Queued evaluation was restarted or stopped being fetched");
+                }
+                f.Complete(p);
+                p.MergeStatus = original == "succeeded" ? "conflicts" : "succeeded";
+                await f.Service.RefreshAsync();
+                Check(f.View(p).Gates["merge"].Label == (original == "succeeded" ? "Conflicts" : "Clean") &&
+                    !f.View(p).MergeRecheckAwaitingEvidence && f.View(p).MergeRecheckError is null,
+                    "Final exact-pair result did not converge in the opposite direction");
+                f.Clock.Advance(TimeSpan.FromHours(2));
+                await f.Service.RefreshAsync();
+                Check(f.Patches.Count == 5, "Fresh result kept requesting recovery");
+            });
+
+        await test("failed preflights back off and cannot starve unwritten peers under the four-request cap", async () =>
+        {
+            using var f = new Fixture { ReturnQueued = false };
+            var prs = Enumerable.Range(1, 9).Select(id => f.Add(id: id)).ToArray();
+            foreach (var p in prs) p.Preview = Fixture.New;
+            var preflight = false;
+            var failures = new Dictionary<string, int>();
+            f.Service.Changed += s => preflight = !s.Refreshing;
+            f.BeforePrRead = (p, _) =>
+            {
+                if (preflight && (failures.ContainsKey(p.Key) || failures.Count < 4))
+                {
+                    failures[p.Key] = failures.GetValueOrDefault(p.Key) + 1;
+                    f.FailPrs.Add(p.Key);
+                }
+                else f.FailPrs.Remove(p.Key);
+            };
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 0, "Fixture did not exercise failed preflights");
+            f.Clock.Advance(TimeSpan.FromMinutes(2));
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 4 && f.Patches.All(key => !failures.ContainsKey(key)), "Failed preflights starved first peers");
+            f.Clock.Advance(TimeSpan.FromMinutes(2));
+            await f.Service.RefreshAsync();
+            Check(prs.Where(p => !failures.ContainsKey(p.Key)).All(p => f.Patches.Contains(p.Key)), "Unwritten last peer was starved by retries");
+            var backedOff = prs.Where(p => failures.GetValueOrDefault(p.Key) >= 2).ToArray();
+            Check(backedOff.Length == 3, "Fixture did not exercise repeated preflight failures");
+            var reads = backedOff.Select(f.Reads).ToArray();
+            f.BeforePrRead = null; f.FailPrs.Clear();
+            f.Clock.Advance(TimeSpan.FromMinutes(2));
+            await f.Service.RefreshAsync();
+            Check(backedOff.Select((p, i) => f.Reads(p) == reads[i] + 1).All(x => x),
+                "Repeated failed preflights bypassed slow retry backoff");
+        });
+
+        await test("merge forbidden writes back off repeatedly and current success supersedes the error", async () =>
+        {
+            using var f = new Fixture { PatchFailure = HttpStatusCode.Forbidden };
+            var p = f.Add(); p.Preview = Fixture.New;
+            await f.Service.RefreshAsync();
+            for (var minute = 2; minute <= 64; minute += 2)
+            {
+                f.Clock.Advance(TimeSpan.FromMinutes(2));
+                await f.Service.RefreshAsync();
+                var expected = minute < 32 ? 2 : minute < 62 ? 3 : 4;
+                Check(f.Patches.Count == expected && f.View(p).Gates["merge"].Label == "Check error" &&
+                    f.View(p).MergeRecheckError!.Contains("403"), "403 was replayed early or lost its current error");
+            }
+            f.Complete(p);
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 4 && f.View(p).Gates["merge"].Label == "Clean" &&
+                f.View(p).MergeRecheckError is null, "Current success retained a stale 403 or restarted");
+        });
+
+        await test("merge forced checks of current results stop after bounded failure recovery", async () =>
+        {
+            using var f = new Fixture { PatchFailure = HttpStatusCode.Forbidden };
+            var p = f.Add();
+            await f.Service.RefreshAsync(forceMergeCheck: true);
+            f.Clock.Advance(TimeSpan.FromMinutes(2));
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 2, "Force error did not receive its initial retry");
+            f.Clock.Advance(TimeSpan.FromHours(2));
+            await f.Service.RefreshAsync();
+            Check(f.Patches.Count == 2 && f.View(p).Gates["merge"].Label == "Clean" &&
+                f.View(p).MergeRecheckError!.Contains("403"), "A failed fresh sweep became perpetual or hid its failure");
+        });
 
         await test("target read failure cannot erase the baseline or hide later external target movement", async () =>
         {
@@ -987,7 +1097,7 @@ static class MergeChecksTests
             Check(f.View(friend).Gates["merge"].Detail?.Contains("Re-check merge") == true, "Unwatched stale PR promised an automatic re-check: " + f.View(friend).Gates["merge"].Detail);
             f.Store.Current.Whitelist.Add("Friend");
             f.Service.ApplyMonitoringSettings();
-            Check(f.View(friend).IsWatched && f.View(friend).Gates["merge"].Detail?.Contains("scheduled re-check") == true, "Re-watching did not refresh merge guidance: " + f.View(friend).Gates["merge"].Detail);
+            Check(f.View(friend).IsWatched && f.View(friend).Gates["merge"].Label == "Retry scheduled", "Re-watching did not refresh merge guidance: " + f.View(friend).Gates["merge"].Detail);
         });
 
         await test("unwatching an author while the automatic re-check send is blocked stops its PATCH", async () =>
@@ -1507,6 +1617,7 @@ static class MergeChecksTests
             var pr = new PullRequest(repo, id); _prs.Add(pr); return pr;
         }
         public PrView View(PullRequest pr) => Service.Find(pr.Key);
+        public int Reads(PullRequest pr) => _prReads.GetValueOrDefault(pr.Key);
         public void Complete(PullRequest pr) { pr.MergeStatus = "succeeded"; pr.Preview = Heads[pr.Repo]; pr.SourcePreview = pr.Source; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)

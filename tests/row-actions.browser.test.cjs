@@ -374,7 +374,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       await frame();
       await evaluate(`S.expanded.clear();S.lane=null;S.repo='';S.q='';S.scope='all';
         document.querySelector('#search').value='';
-        S.rowOrder=[];S.orderRevision=null;S.laneRetained.clear();S.runs.clear();S.runHistoryOpen.clear();S.busy.clear();closeRowMenu();
+        S.rowOrder=[];S.orderRevision=null;S.runs.clear();S.runHistoryOpen.clear();S.busy.clear();closeRowMenu();
         window.holdLog=false;S.settings.hidden=['sample-deploy-id:1001'];S.settings.ignoreDrafts=false;S.hideUndo=[];
         window.confirmations=[];window.confirmResult=true;window.autoFailure=false;S.autoCompleteErrors.clear();
         window.explainSequence=0;S.explanations.clear();S.explanationPrs?.clear();explanationArtifacts.clear();investigationDrafts.clear();
@@ -2298,6 +2298,41 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       assert.equal(await evaluate(`document.querySelector('.pr').dataset.key`), 'sample-api-id:104');
     });
 
+    await t.test('active lane membership updates after pointer and keyboard interaction without changing action identity', async () => {
+      for (const lane of ['needsHuman', 'waiting']) {
+        await reset(true);
+        const key = 'sample-service-id:101', other = 'sample-api-id:104';
+        await move(10, 10);
+        await evaluate(`S.lane='${lane}';setSnapshot({...S.snap,prs:S.snap.prs.map(p=>({...p,lane:'${lane}'}))});render();`);
+        const rowKeys = () => evaluate(`[...document.querySelectorAll('#rows > .pr')].map(p=>p.dataset.key)`);
+        const original = await rowKeys();
+        const p = await point(key, '.row [data-act="open"]');
+        await move(p.x, p.y);
+        await evaluate(`setSnapshot({...S.snap,prs:S.snap.prs.map(p=>p.key==='${key}'?{...p,lane:'blocked'}:p)})`);
+        assert.equal(await evaluate('!!S.pendingSnapshot'), true);
+        await press(p); await release(p);
+        assert.match((await calls()).at(-1).url, /sample-service\/pullrequest\/101$/);
+        await move(10, 10); await frame();
+        assert.deepEqual(await rowKeys(), original.filter(k => k !== key));
+        assert.equal(await evaluate(`document.querySelector('[data-lane="${lane}"] .n').textContent`), '1');
+        assert.equal(await evaluate(`document.querySelector('[data-lane="blocked"] .n').textContent`), '1');
+
+        await keyboard('Tab', 9);
+        await evaluate(`document.querySelector('#rows [data-act="open"]').focus();
+          setSnapshot({...S.snap,prs:S.snap.prs.map(p=>p.key==='${key}'?{...p,lane:'${lane}'}:{...p,lane:'blocked'})})`);
+        assert.equal(await evaluate('!!S.pendingSnapshot'), true);
+        await keyboard('Enter', 13);
+        assert.match((await calls()).at(-1).url, /sample-api\/pullrequest\/104$/);
+        await evaluate(`document.querySelector('#search').focus()`); await frame();
+        assert.deepEqual(await rowKeys(), [key]);
+        assert.equal(await evaluate(`document.querySelector('[data-lane="${lane}"] .n').textContent`), '1');
+
+        await evaluate(`setSnapshot({...S.snap,prs:S.snap.prs.map(p=>({...p,lane:'${lane}'}))})`);
+        assert.deepEqual(await rowKeys(), original);
+        assert.ok(original.includes(other));
+      }
+    });
+
     await t.test('filters, updated order and expanded-row commands use displayed identity, never an index', async () => {
       await reset();
       await evaluate(`S.snap.prs.reverse();render();S.repo='contoso/sample/sample-service';render();`);
@@ -2530,18 +2565,19 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       await click(await point(target, '.row [data-act="autocomplete"]'));
       await move(10, 10); await frame();
       const keys = () => evaluate(`[...document.querySelectorAll('.pr')].map(e=>e.dataset.key)`);
+      assert.deepEqual(await keys(), before.filter(key => key !== target));
+      assert.doesNotMatch(await evaluate(`document.querySelector('#statusline').textContent`), /changed lane stay here/);
+      await evaluate(`S.lane=null;render()`);
       assert.deepEqual(await keys(), before);
       assert.equal(await evaluate(`document.querySelector('[data-key="${target}"] .row-lane').textContent`), 'Blocked');
       assert.equal(await evaluate(`S.snap.prs.find(p=>p.key==='${target}').updated`), '2099-01-01T00:00:00Z');
       assert.equal(await evaluate(`document.querySelector('[data-key="${target}"]').classList.contains('open')`), true);
-      assert.match(await evaluate(`document.querySelector('#statusline').textContent`), /changed lane stay here/);
       const p = await point(target, '.row [data-act="pop"]');
       await click(p);
       assert.deepEqual((await calls()).filter(c => c.method === 'openPop').at(-1), { method: 'openPop', key: p.key });
       await move(10, 10); await frame();
       await evaluate(`setSnapshot({...S.snap,prs:[...S.snap.prs].reverse(),mergeCheckStatus:'Merge re-check: automatic sweep'})`);
       assert.deepEqual(await keys(), before, 'Full refresh/merge sweep must not restore Updated sorting');
-      await evaluate(`S.lane=null;S.laneRetained.clear();render()`);
       await evaluate(`document.querySelector('#refreshBtn').click()`);
       await frame();
       const sorted = await keys(); // Needs Human remains above Blocked on explicit refresh.
@@ -3487,7 +3523,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       assert.deepEqual(await where(), { shelf: 0, cards: 1, owners: [key], rowShown: true });
       for (const view of [`S.lane='blocked'`, `S.lane='waiting'`, `S.lane='completed'`, `S.lane='needsHuman'`, `S.lane=null;S.q='no matching PR'`,
         `S.q='';S.repo='sample-api'`, `S.repo='';S.scope='watched'`, `S.scope='all'`]) {
-        await evaluate(`S.laneRetained.clear();${view};render();`); await frame();
+        await evaluate(`${view};render();`); await frame();
         const w = await where();
         assert.equal(w.shelf, 0, `${view}: a loaded PR's run must never render below the view`);
         assert.deepEqual(w.owners, w.rowShown ? [key] : [], `${view}: run panel must follow its own row`);

@@ -6,7 +6,7 @@ namespace AdoPrView;
 public sealed partial class PrService
 {
     const int MergeChecksPerRefresh = 4;
-    const int MergeAttemptsPerRevision = 2;
+    const int MergeFastAttempts = 2;
     readonly record struct MergePins(string Source, string Target);
     readonly record struct MergeObservation(string Status, MergePins? Pins, string? EvaluationId);
     readonly record struct MergeHeadRead(string Commit, long Sequence);
@@ -17,10 +17,13 @@ public sealed partial class PrService
         public DateTimeOffset NextAttempt;
         public MergePins? AttemptedPins;
         public int Attempts;
+        public int Failures;
+        public DateTimeOffset? LastAttemptAt;
         public long ForceHandled;
         public MergeObservation? AttemptedObservation;
         public MergeObservation? BeforeRequest;
         public string? Error;
+        public MergeObservation? ErrorObservation;
     }
 
     readonly Dictionary<string, MergeCheck> _mergeChecks = new(StringComparer.OrdinalIgnoreCase);
@@ -30,6 +33,8 @@ public sealed partial class PrService
     static bool MergeRestartDeferred(string status) => status is "queued" or "notSet";
     static bool TerminalMerge(string status) => status is "succeeded" or "conflicts" or "failure" or "rejectedByPolicy";
     TimeSpan MergeCadence => TimeSpan.FromMinutes(Math.Max(1, _store.Current.MergeCheckMinutes));
+    TimeSpan MergeRetryDelay(MergeCheck check) =>
+        check.Attempts >= MergeFastAttempts || check.Failures >= MergeFastAttempts ? MergeCadence * 3 : MergeCadence;
     bool Monitored(PrView pr) => pr.IsActive && !pr.IsHidden && !pr.IsIgnoredDraft && !(_store.Current.IgnoreDrafts && pr.IsDraft) &&
         !_store.Current.Hidden.Contains(pr.Key, StringComparer.OrdinalIgnoreCase) &&
         _store.Current.Repos.Any(r => r.Key == $"{pr.Org}/{pr.Project}/{pr.Repo}".ToLowerInvariant());
@@ -50,8 +55,16 @@ public sealed partial class PrService
     static Gate MergeGate(PrView pr)
     {
         var freshness = PreviewFreshness(pr);
-        var guidance = (pr.IsMine || pr.IsWatched) && !pr.MergeRecheckLimitReached
-            ? "Awaiting scheduled re-check." : "Use Re-check merge to request a new preview.";
+        var retry = pr.MergeRecheckRetryEligible
+            ? pr.MergeRecheckRetryAt == default ? "A merge re-check is scheduled."
+                : $"Next automatic attempt on a refresh at or after {pr.MergeRecheckRetryAt:u}."
+            : "Use Re-check merge to request a new preview.";
+        Gate unverified = pr.MergeCheckError is not null || pr.MergeRecheckError is not null
+            ? new("warn", "Check error")
+            : pr.MergeRecheckAwaitingEvidence
+                ? new("na", "Waiting for ADO", $"ADO accepted the request; waiting for an updated merge result. {retry}")
+                : new("warn", pr.MergeRecheckRetryEligible ? "Retry scheduled" : "Unverified",
+                    $"The current source and target revisions have not been verified by ADO. {retry}");
         Gate gate = pr.MergeStatus switch
         {
             "failure" => new("fail", "Failed", pr.MergeFailure),
@@ -59,13 +72,10 @@ public sealed partial class PrService
             "queued" => new("pending", "Queued", "ADO reports a queued merge evaluation; human actions can proceed."),
             "succeeded" when freshness == MergeFreshness.Current => new("ok", "Clean"),
             "conflicts" when freshness == MergeFreshness.Current => new("fail", "Conflicts", $"Conflicts with {pr.TargetBranch}"),
-            "succeeded" when freshness == MergeFreshness.Earlier => new("na", "Previous result", $"An earlier preview was clean; the current revisions have not been verified. {guidance}"),
-            "conflicts" when freshness == MergeFreshness.Earlier => new("warn", "Earlier conflict", $"ADO reported conflicts for older revisions; the current revisions have not been verified. {guidance}"),
-            "succeeded" or "conflicts" => new("warn", "Unverified", "The current source and target commits could not both be matched to the ADO preview."),
+            "succeeded" or "conflicts" => unverified,
             _ => new("warn", "Unknown", "ADO has not reported a completed merge preview."),
         };
-        var details = new[] { gate.Detail, pr.MergeCheckError, pr.MergeRecheckError,
-            pr.MergeRecheckAwaitingEvidence ? "ADO accepted a re-check; no new evaluation observed yet." : null };
+        var details = new[] { gate.Detail, pr.MergeCheckError, pr.MergeRecheckError };
         return gate with { Detail = string.Join(" ", details.Where(s => !string.IsNullOrEmpty(s))) };
     }
 
@@ -124,6 +134,14 @@ public sealed partial class PrService
     void ApplyMergeCheckState(PrView pr, bool freshObservation = true)
     {
         var check = CheckFor(pr);
+        if (freshObservation && check.ErrorObservation is { } failed &&
+            TerminalMerge(pr.MergeStatus) && PreviewFreshness(pr) == MergeFreshness.Current &&
+            ObserveMerge(pr) != failed)
+        {
+            check.Error = null;
+            check.ErrorObservation = null;
+            check.Failures = 0;
+        }
         if (freshObservation && check.BeforeRequest is { } before)
         {
             var observed = ObserveMerge(pr);
@@ -138,29 +156,29 @@ public sealed partial class PrService
         pr.MergeRecheckPending = pr.MergeStatus == "queued";
         pr.MergeRecheckFailure = check.Error;
         pr.MergeRecheckRetryAt = check.NextAttempt;
-        pr.MergeRecheckLimitReached = check.Attempts >= MergeAttemptsPerRevision && CurrentPins(pr) == check.AttemptedPins;
-        pr.MergeRecheckRetryEligible = CanAutomaticallyRecheck(pr) && NeedsAutomaticCheck(pr, check);
+        pr.MergeRecheckRetryEligible = Monitored(pr) && (pr.IsMine || pr.IsWatched) &&
+            CanAutomaticallyRecheck(pr) && NeedsAutomaticCheck(pr, check);
         SetMergeRecheckError(pr);
     }
 
     static void SetMergeRecheckError(PrView pr) =>
         pr.MergeRecheckError = pr.MergeRecheckFailure is null ? null : pr.MergeRecheckFailure + (
-            !pr.IsMine && !pr.IsWatched || pr.MergeRecheckLimitReached ? " Use Re-check merge to retry."
+            !pr.IsMine && !pr.IsWatched ? " Use Re-check merge to retry."
             : !pr.MergeRecheckRetryEligible ? " Automatic re-checks are paused without a verified eligible preview."
             : $" Retrying on a later refresh (not before {pr.MergeRecheckRetryAt:u}).");
 
     static bool CanAutomaticallyRecheck(PrView pr) => CurrentPins(pr) is not null && TerminalMerge(pr.MergeStatus) &&
-        (pr.MergeStatus != "conflicts" || PreviewFreshness(pr) == MergeFreshness.Earlier);
+        (pr.MergeStatus != "conflicts" || PreviewFreshness(pr) != MergeFreshness.Current);
 
     bool NeedsAutomaticCheck(PrView pr, MergeCheck check) => check.ForceHandled < _mergeForce ||
-        (check.Error is not null && check.AttemptedPins == CurrentPins(pr) && check.AttemptedObservation == ObserveMerge(pr)) ||
+        (check.Error is not null && check.Attempts < MergeFastAttempts && check.Failures < MergeFastAttempts &&
+            check.AttemptedPins == CurrentPins(pr) && check.AttemptedObservation == ObserveMerge(pr)) ||
         (pr.MergeStatus is "succeeded" or "conflicts" && PreviewFreshness(pr) != MergeFreshness.Current);
 
     bool AutomaticCheckDue(PrView pr, MergeCheck check)
     {
         if (!Monitored(pr) || (!pr.IsMine && !pr.IsWatched) || !CanAutomaticallyRecheck(pr)) return false;
         var samePins = check.AttemptedPins == CurrentPins(pr);
-        if (samePins && check.Attempts >= MergeAttemptsPerRevision) return false;
         if ((samePins || check.BeforeRequest is not null || check.Error is not null) &&
             _time.GetUtcNow() < check.NextAttempt) return false;
         return NeedsAutomaticCheck(pr, check);
@@ -172,13 +190,13 @@ public sealed partial class PrService
         foreach (var pr in prs.Where(p => p.Error is null && Monitored(p)))
         {
             ApplyMergeCheckState(pr);
-            if (pr.MergeStatus == "conflicts" && PreviewFreshness(pr) != MergeFreshness.Earlier)
+            if (pr.MergeStatus == "conflicts" && PreviewFreshness(pr) == MergeFreshness.Current)
                 CheckFor(pr).ForceHandled = _mergeForce;
             Classify(pr);
         }
         return prs.Where(p => p.Error is null && AutomaticCheckDue(p, CheckFor(p)))
-            .OrderByDescending(p => p.MergeStatus == "conflicts")
-            .ThenBy(p => CheckFor(p).RequestedAt)
+            .OrderBy(p => CheckFor(p).LastAttemptAt)
+            .ThenByDescending(p => p.MergeStatus == "conflicts")
             .Take(MergeChecksPerRefresh).ToList();
     }
 
@@ -220,9 +238,13 @@ public sealed partial class PrService
     {
         ApplyMergeCheckState(pr);
         var check = CheckFor(pr);
-        var retryAt = _time.GetUtcNow().AddSeconds(Math.Max(30, _store.Current.RefreshSeconds));
+        check.Failures = Math.Min(MergeFastAttempts, check.Failures + 1);
+        if (check.Failures >= MergeFastAttempts) check.ForceHandled = _mergeForce;
+        var retryAt = _time.GetUtcNow() + (check.Attempts >= MergeFastAttempts || check.Failures >= MergeFastAttempts
+            ? MergeRetryDelay(check) : TimeSpan.FromSeconds(Math.Max(30, _store.Current.RefreshSeconds)));
         if (check.BeforeRequest is null || retryAt > check.NextAttempt) check.NextAttempt = retryAt;
         check.Error = $"Merge re-check failed: {ex.Message}.";
+        check.ErrorObservation = ObserveMerge(pr);
     }
 
     static void ReadMergeFields(PrView pr, JsonNode json)
@@ -257,6 +279,7 @@ public sealed partial class PrService
         var skipped = new MergeRecheckResult(false, $"!{pr.Id} is no longer active, monitored or eligible; no merge re-check requested.");
         if (!Monitored(pr)) return skipped;
         var check = CheckFor(pr);
+        check.LastAttemptAt = _time.GetUtcNow();
         var cur = await _ado.GetAsync(PrApi(pr));
         await ReadMergeDetailAsync(pr, cur);
         ApplyMergeCheckState(pr);
@@ -268,7 +291,7 @@ public sealed partial class PrService
             return new(false, $"ADO already accepted a re-check for !{pr.Id}; no new evaluation has been observed yet.");
         if (automatic && !AutomaticCheckDue(pr, check))
         {
-            if (pr.MergeStatus == "conflicts" && PreviewFreshness(pr) != MergeFreshness.Earlier) check.ForceHandled = _mergeForce;
+            if (pr.MergeStatus == "conflicts" && PreviewFreshness(pr) == MergeFreshness.Current) check.ForceHandled = _mergeForce;
             return skipped;
         }
 
@@ -281,8 +304,12 @@ public sealed partial class PrService
                 MarkWatched([pr]);
                 if (!Monitored(pr) || automatic && (!pr.IsMine && !pr.IsWatched)) return false;
                 var pins = CurrentPins(pr);
-                if (pins is not null && check.AttemptedPins != pins) { check.AttemptedPins = pins; check.Attempts = 0; }
-                check.Attempts++;
+                if (pins is not null && check.AttemptedPins != pins)
+                {
+                    check.AttemptedPins = pins;
+                    check.Attempts = check.Failures = 0;
+                }
+                check.Attempts = Math.Min(MergeFastAttempts, check.Attempts + 1);
                 check.AttemptedObservation = ObserveMerge(pr);
                 if (automatic) check.ForceHandled = _mergeForce;
                 return true;
@@ -293,8 +320,10 @@ public sealed partial class PrService
         // An accepted manual request also satisfies any outstanding forced sweep.
         if (!automatic) check.ForceHandled = _mergeForce;
         check.RequestedAt = _time.GetUtcNow();
-        check.NextAttempt = check.RequestedAt.Value + MergeCadence;
+        check.NextAttempt = check.RequestedAt.Value + MergeRetryDelay(check);
         check.Error = null;
+        check.ErrorObservation = null;
+        check.Failures = 0;
         check.BeforeRequest = ObserveMerge(pr);
         accepted?.Invoke();
 

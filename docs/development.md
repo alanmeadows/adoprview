@@ -599,5 +599,23 @@ dotnet run --project tests\AdoPrView.Tests -c Release
 Remove-Item Env:\ADOPRVIEW_TEST_FILTER, Env:\ADOPRVIEW_TEST_POP_WEBVIEW
 ```
 
+Merge recovery regressions use synthetic ADO replies and a virtual clock. They
+exercise both stages: immediate GET after an accepted restart and periodic result
+reads between spaced restart requests, including unchanged and queued responses,
+missing preview commits, both clean/conflict transitions, target churn, repeated
+403s, failed-preflight fairness and superseded errors. Lane membership tests cover
+Needs Human/Waiting to Blocked and back, surviving order, counters, and pointer/
+keyboard action identity in headless Edge without screenshots or live ADO calls.
+
+```powershell
+$env:ADOPRVIEW_TEST_FILTER = 'merge|restart|conflict|target|preflight|sweep|draft'
+dotnet run --project tests\AdoPrView.Tests -c Release
+Remove-Item Env:\ADOPRVIEW_TEST_FILTER
+node --test tests\approval-ui.test.cjs
+$env:ROW_TEST_FILTER = 'active lane membership|keyboard-focused controls|multi-action sequence|Needs Human merge order|settings'
+node --test --test-name-pattern='real row hit testing' tests\row-actions.browser.test.cjs
+Remove-Item Env:\ROW_TEST_FILTER
+```
+
 See [DESIGN.md](DESIGN.md) for the architecture, approval provider contract,
 ADO calls, classification and merge preview scheduling.
