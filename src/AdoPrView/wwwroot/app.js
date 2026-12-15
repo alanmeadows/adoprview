@@ -1771,9 +1771,13 @@ async function onAction(act, el, key) {
               Object.keys(expected).some(k => k !== 'vote' && expected[k] !== target[k]) ||
               !Array.isArray(updated.reviewers) || !Array.isArray(updated.humanActions) || !updated.gates)
             throw new Error('ADO approval read-back was not confirmed. ADO may have recorded your vote; refresh and check the PR before retrying.');
-          S.snap = { ...S.snap, prs: S.snap.prs.map(pr => pr.key === key ? updated : pr) };
-          if (S.pendingSnapshot) S.pendingSnapshot = { ...S.pendingSnapshot, prs: S.pendingSnapshot.prs.map(pr =>
-            pr.key === key && JSON.stringify(pr.reviewVote?.target) === JSON.stringify(expected) ? updated : pr) };
+          const current = S.pendingSnapshot || S.snap;
+          if (current.prs.some(pr => pr.key === key && JSON.stringify(pr.reviewVote?.target) === JSON.stringify(expected)))
+            setSnapshot({ ...current, prs: current.prs.map(pr => pr.key === key ? updated : pr) });
+          // A vote can update in place; lane, membership and other structural readback wait for idle.
+          S.snap = { ...S.snap, prs: S.snap.prs.map(pr =>
+            pr.key === key && JSON.stringify(pr.reviewVote?.target) === JSON.stringify(expected)
+              ? { ...pr, reviewVote: updated.reviewVote } : pr) };
           S.reviewVotes.set(key, { kind: 'confirmed', message: result.message });
           toast(result.message);
         } catch (e) {

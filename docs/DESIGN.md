@@ -59,6 +59,10 @@ enough detail inline that you rarely need to click into ADO.
   ADO has no atomic revision-conditioned vote: post-write races or failed reads
   explicitly report an unconfirmed, possibly recorded vote, without retry or
   rollback. Policy classification comes from refreshed ADO state, not the vote.
+  The frontend overlays only the confirmed vote controls during row interaction;
+  the full readback (including lane/membership/actions) goes through the deferred
+  snapshot path. Title expansion and PoP cannot expose its structural changes
+  early, and a newer pending revision is never replaced by an older vote reply.
 * **Approval provider (optional):** the provider's **+1** action occupies the
   Review slot when offered; otherwise it shows ordinary **Approve**. Ordinary
   approval is also available in expanded **Your ADO review** details.
@@ -255,10 +259,19 @@ Read fan-out, automatic restart preflights/PATCH/readback, manual actions and
 transport retries share this admission gate. `Retry-After` delta/date headers
 extend a shared not-before deadline on every response, including HTTP 200 and
 non-replayed writes. Waiters recheck extensions and resume one spaced dispatch
-at a time, never as a catch-up burst. Retries reuse this same wait, not a second
+at a time, never as a catch-up burst. Relative deadlines use the monotonic
+Stopwatch clock, and the next slot starts after synchronous HTTP send startup
+returns, without awaiting the response. Retries reuse this same wait, not a second
 sleep; success and once-only writes are never replayed. Cancellation and the
 fresh `beforeSend` guard are checked after admission waits. There is no separate
 automatic-restart sleep/timer or randomized priority order.
+
+All REST responses expose headers before body buffering, so Retry-After takes
+effect even while a JSON/text body is slow or stalled. Buffered requests retain
+one HTTP timeout across headers and body, the configured buffer size limit,
+caller cancellation and response disposal on failure. Bounded streaming retains
+its existing header-only HTTP timeout and explicit caller-controlled body reads;
+once-only merge PATCH responses are not buffered.
 
 Full refreshes share lazy exact-ref reads, including fork source repository/project
 identity. Only a preview matching both current source and target commits proves

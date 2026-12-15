@@ -971,6 +971,28 @@ test('a later vote reset or revision change clears earlier ordinary-approval suc
   assert.equal(hooks.S.snap.prs[0].reviewVote.vote, 0);
 });
 
+test('ordinary approval keeps lane and actions in the displayed snapshot until interaction ends', async () => {
+  const { hooks, pr, window, elements } = setup();
+  addReviewVote(pr);
+  hooks.setSnapshot(hooks.S.snap);
+  hooks.S.lane = 'needsHuman';
+  hooks.S.pointerInRows = true;
+  const result = approvedResult(pr);
+  result.pr.lane = 'waiting';
+  result.pr.humanActions = [];
+  window.MockHost.rpc = async () => result;
+  await hooks.onAction('approve', {}, pr.key);
+  assert.equal(hooks.S.snap.prs[0].lane, 'needsHuman');
+  assert.equal(hooks.S.snap.prs[0].reviewVote.vote, 10);
+  assert.equal(hooks.S.pendingSnapshot.prs[0].lane, 'waiting');
+  await hooks.onAction('toggle', {}, pr.key);
+  assert.match(elements.get('#rows').innerHTML, /data-key="repo:123"/);
+  hooks.S.pointerInRows = false;
+  hooks.flushRowUpdates();
+  assert.equal(hooks.S.snap.prs[0].lane, 'waiting');
+  assert.doesNotMatch(elements.get('#rows').innerHTML, /data-key="repo:123"/);
+});
+
 test('ignored drafts are opt-in, excluded from attention and discoverable without write actions', () => {
   const { hooks, pr, elements } = setup();
   pr.isDraft = true;

@@ -67,8 +67,8 @@ public sealed class AdoClient
     readonly SemaphoreSlim _dispatch = new(1, 1);
     readonly object _paceGate = new();
     readonly TimeSpan _dispatchSpacing;
-    DateTimeOffset _nextDispatch;
-    DateTimeOffset _notBefore;
+    long _nextDispatch;
+    long _notBefore;
 
     public AdoClient() : this(new HttpClient(new SocketsHttpHandler
     {
@@ -139,7 +139,10 @@ public sealed class AdoClient
         return string.IsNullOrWhiteSpace(text) ? new JsonObject() : JsonNode.Parse(text)!;
     }
 
-    async Task<HttpResponseMessage> DispatchAsync(HttpRequestMessage req, bool buffer, Func<bool>? beforeSend, CancellationToken ct)
+    static long After(TimeSpan delay) => Stopwatch.GetTimestamp() + (long)Math.Ceiling(delay.TotalSeconds * Stopwatch.Frequency);
+
+    async Task<HttpResponseMessage> DispatchAsync(HttpRequestMessage req, Func<bool>? beforeSend,
+        CancellationTokenSource timeout, CancellationToken ct)
     {
         Task<HttpResponseMessage> response;
         await _dispatch.WaitAsync(ct);
@@ -150,15 +153,16 @@ public sealed class AdoClient
                 TimeSpan delay;
                 lock (_paceGate)
                 {
-                    var now = DateTimeOffset.UtcNow;
-                    delay = (_notBefore > _nextDispatch ? _notBefore : _nextDispatch) - now;
+                    var now = Stopwatch.GetTimestamp();
+                    delay = TimeSpan.FromSeconds((Math.Max(_notBefore, _nextDispatch) - now) / (double)Stopwatch.Frequency);
                     if (delay <= TimeSpan.Zero)
                     {
                         ct.ThrowIfCancellationRequested();
                         if (beforeSend is not null && !beforeSend()) throw new AdoRequestSkippedException();
-                        // Reserve from actual dispatch time, never from an expired slot after a cooldown.
-                        _nextDispatch = DateTimeOffset.UtcNow + _dispatchSpacing;
-                        response = _http.SendAsync(req, buffer ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead, ct);
+                        timeout.CancelAfter(_http.Timeout);
+                        // Synchronous send startup can be slow. Space from its return, not an earlier wall-clock slot.
+                        try { response = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token); }
+                        finally { _nextDispatch = After(_dispatchSpacing); }
                         break;
                     }
                 }
@@ -174,7 +178,7 @@ public sealed class AdoClient
         if (delay <= TimeSpan.Zero) return;
         lock (_paceGate)
         {
-            var until = DateTimeOffset.UtcNow + delay;
+            var until = After(delay);
             if (until > _notBefore) _notBefore = until;
         }
     }
@@ -188,29 +192,40 @@ public sealed class AdoClient
             {
                 using var req = build();
                 req.Headers.Authorization = await _getToken(attempt > 0).WaitAsync(ct);
-                var resp = await DispatchAsync(req, buffer, beforeSend, ct);
-                var retryAfter = resp.Headers.RetryAfter;
-                var delay = retryAfter?.Delta ?? retryAfter?.Date - DateTimeOffset.UtcNow;
-                if (delay is { } pause) DeferRequests(pause);
-                if (resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.NonAuthoritativeInformation) return resp;
-                var status = resp.StatusCode;
-                if (retry && attempt == 0 && status is HttpStatusCode.Unauthorized or HttpStatusCode.NonAuthoritativeInformation)
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                HttpResponseMessage? resp = null;
+                try
                 {
-                    resp.Dispose();
-                    continue;
+                    resp = await DispatchAsync(req, beforeSend, timeout, ct);
+                    var retryAfter = resp.Headers.RetryAfter;
+                    var delay = retryAfter?.Delta ?? retryAfter?.Date - DateTimeOffset.UtcNow;
+                    if (delay is { } pause) DeferRequests(pause);
+                    if (buffer) await resp.Content.LoadIntoBufferAsync(_http.MaxResponseContentBufferSize, timeout.Token);
+                    if (resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.NonAuthoritativeInformation)
+                    {
+                        var result = resp;
+                        resp = null;
+                        return result;
+                    }
+                    var status = resp.StatusCode;
+                    if (retry && attempt == 0 && status is HttpStatusCode.Unauthorized or HttpStatusCode.NonAuthoritativeInformation)
+                        continue;
+                    if (retry && attempt < 2 && ((int)status == 429 || (int)status >= 500))
+                    {
+                        if (delay is null) DeferRequests(TimeSpan.FromSeconds(2 * (attempt + 1)));
+                        continue;
+                    }
+                    var err = await resp.Content.ReadAsStringAsync(timeout.Token);
+                    string msg;
+                    try { msg = JsonNode.Parse(err)?["message"]?.GetValue<string>() ?? err; } catch { msg = err; }
+                    if (msg.Length > 400) msg = msg[..400];
+                    throw new AdoException($"{(int)status} {status}: {msg}", status);
                 }
-                if (retry && attempt < 2 && ((int)status == 429 || (int)status >= 500))
+                catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested)
                 {
-                    if (delay is null) DeferRequests(TimeSpan.FromSeconds(2 * (attempt + 1)));
-                    resp.Dispose();
-                    continue;
+                    throw new TaskCanceledException("The ADO request exceeded the configured HTTP timeout.", new TimeoutException(ex.Message, ex), timeout.Token);
                 }
-                var err = await resp.Content.ReadAsStringAsync(ct);
-                resp.Dispose();
-                string msg;
-                try { msg = JsonNode.Parse(err)?["message"]?.GetValue<string>() ?? err; } catch { msg = err; }
-                if (msg.Length > 400) msg = msg[..400];
-                throw new AdoException($"{(int)status} {status}: {msg}", status);
+                finally { resp?.Dispose(); }
             }
         }
         finally { _throttle.Release(); }

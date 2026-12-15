@@ -609,7 +609,13 @@ keyboard action identity in headless Edge without screenshots or live ADO calls.
 `ADO pacing` tests exercise actual dispatch times with injected short spacing
 (other offline clients default to zero), parallel responses, shared Retry-After
 on 200/429/once-only writes, HTTP dates, extended deadlines, cancellation and
-fresh send guards. Production uses a 75 ms minimum; no tests contact ADO.
+fresh send guards. They assert the full injected minimum using Stopwatch, include
+slow synchronous send startup, and hold/stall buffered JSON/text bodies to verify
+header-time cooldowns, one headers-plus-body timeout, cancellation and disposal.
+Streaming keeps its original header-only timeout. Production uses a 75 ms minimum;
+no tests contact ADO. `ordinary Approve` Edge cases also move a filtered PR from
+Needs Human to Waiting, then expand its title and click PoP while the full
+readback remains pending, checking vote controls and exact action identity.
 
 ```powershell
 $env:ADOPRVIEW_TEST_FILTER = 'merge|restart|conflict|target|preflight|sweep|draft'
@@ -619,7 +625,7 @@ $env:ADOPRVIEW_TEST_FILTER = 'ADO pacing'
 dotnet run --project tests\AdoPrView.Tests -c Release
 Remove-Item Env:\ADOPRVIEW_TEST_FILTER
 node --test tests\approval-ui.test.cjs
-$env:ROW_TEST_FILTER = 'active lane membership|keyboard-focused controls|multi-action sequence|Needs Human merge order|settings'
+$env:ROW_TEST_FILTER = 'ordinary Approve|active lane membership|keyboard-focused controls|multi-action sequence|Needs Human merge order|settings'
 node --test --test-name-pattern='real row hit testing' tests\row-actions.browser.test.cjs
 Remove-Item Env:\ROW_TEST_FILTER
 ```

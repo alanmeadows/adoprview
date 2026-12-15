@@ -1966,6 +1966,60 @@ test('real row hit testing and action identity across refreshes', { timeout: 900
       }
     });
 
+    await t.test('ordinary Approve defers lane membership through title and PoP clicks under pointer or keyboard focus', async () => {
+      for (const keyboardFocus of [false, true]) {
+        await reset(true);
+        const key = 'sample-service-id:101';
+        await evaluate(`{
+          window.laneApprovalRpc=window.MockHost.rpc;
+          window.MockHost.rpc=async(method,p)=>{
+            const result=await window.laneApprovalRpc(method,p);
+            if(method==='approve'){
+              result.pr.lane='waiting';result.pr.humanActions=[];
+              result.pr.gates.pop={state:'ok',label:'Satisfied'};
+            }
+            return result;
+          };
+          const pr=S.snap.prs.find(p=>p.key==='${key}');
+          pr.isActive=true;pr.repoId='sample-service-id';pr.reviewers=[];delete pr.approval;
+          pr.reviewVote={reviewerId:'offline-reviewer',reviewerName:'Offline Reviewer',vote:0,canApprove:true,
+            target:{reviewerId:'offline-reviewer',sourceCommit:'a'.repeat(40),targetCommit:'b'.repeat(40),
+              sourceRef:'refs/heads/feature',targetRef:'refs/heads/main',iterationId:4,vote:0}};
+          S.lane='needsHuman';window.holdApproval=${keyboardFocus};renderRows();
+        }`);
+        try {
+          const keys = () => evaluate(`[...document.querySelectorAll('#rows > .pr')].map(p=>p.dataset.key)`);
+          const before = await keys();
+          if (keyboardFocus) {
+            await keyboard('Tab', 9);
+            await evaluate(`document.querySelector('[data-key="${key}"] [data-act="approve"]').focus()`);
+            await keyboard('Enter', 13);
+            await evaluate(`document.querySelector('[data-key="${key}"] .c-pr').focus();window.completeApproval()`);
+          } else await click(await point(key, '.row [data-act="approve"]'));
+          await frame();
+          assert.equal(await evaluate(`S.snap.prs.find(p=>p.key==='${key}').lane`), 'needsHuman');
+          assert.equal(await evaluate(`S.pendingSnapshot.prs.find(p=>p.key==='${key}').lane`), 'waiting');
+          assert.equal(await evaluate(`document.querySelector('[data-key="${key}"] [data-act="approve"]').textContent`), 'Approved');
+          if (keyboardFocus) {
+            await evaluate(`document.querySelector('[data-key="${key}"] .c-pr').focus()`);
+            await keyboard('Enter', 13);
+          } else await click(await point(key, '.row .title'));
+          await frame();
+          assert.deepEqual(await keys(), before, 'Title rebuild must not apply the approval lane change while interacting');
+          await click(await point(key, '.row [data-act="pop"]'));
+          await frame();
+          assert.deepEqual(await keys(), before, 'PoP rebuild must retain displayed membership and identity');
+          assert.deepEqual((await calls()).filter(c=>c.method==='openPop').at(-1), {method:'openPop',key});
+          assert.equal((await calls()).filter(c=>c.method==='approve').length, 1);
+          await move(10,10);
+          await evaluate(`document.querySelector('#search').focus()`); await frame();
+          assert.deepEqual(await keys(), before.filter(k=>k!==key));
+        } finally {
+          await evaluate(`window.MockHost.rpc=window.laneApprovalRpc;delete window.laneApprovalRpc;`);
+        }
+      }
+    });
+
     await t.test('Auto turns grey in-place under the pointer only after confirmed set; cancel, refresh, collapse and failure remain truthful', async () => {
       await reset(true);
       const key='sample-service-id:101', neighbor='sample-api-id:104';
