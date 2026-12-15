@@ -64,16 +64,23 @@ public sealed class AdoClient
     readonly HttpClient _http;
     readonly Func<bool, Task<AuthenticationHeaderValue>> _getToken;
     readonly SemaphoreSlim _throttle = new(8, 8);
+    readonly SemaphoreSlim _dispatch = new(1, 1);
+    readonly object _paceGate = new();
+    readonly TimeSpan _dispatchSpacing;
+    DateTimeOffset _nextDispatch;
+    DateTimeOffset _notBefore;
 
     public AdoClient() : this(new HttpClient(new SocketsHttpHandler
     {
         PooledConnectionLifetime = TimeSpan.FromMinutes(5), AutomaticDecompression = DecompressionMethods.All, AllowAutoRedirect = false,
-    }) { Timeout = TimeSpan.FromSeconds(60) }, new TokenProvider().GetAsync) { }
+    }) { Timeout = TimeSpan.FromSeconds(60) }, new TokenProvider().GetAsync, TimeSpan.FromMilliseconds(75)) { }
 
-    internal AdoClient(HttpClient http, Func<bool, Task<AuthenticationHeaderValue>> getToken)
+    internal AdoClient(HttpClient http, Func<bool, Task<AuthenticationHeaderValue>> getToken, TimeSpan dispatchSpacing = default)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(dispatchSpacing, TimeSpan.Zero);
         _http = http;
         _getToken = getToken;
+        _dispatchSpacing = dispatchSpacing;
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("AdoPrView/0.1");
     }
 
@@ -132,6 +139,46 @@ public sealed class AdoClient
         return string.IsNullOrWhiteSpace(text) ? new JsonObject() : JsonNode.Parse(text)!;
     }
 
+    async Task<HttpResponseMessage> DispatchAsync(HttpRequestMessage req, bool buffer, Func<bool>? beforeSend, CancellationToken ct)
+    {
+        Task<HttpResponseMessage> response;
+        await _dispatch.WaitAsync(ct);
+        try
+        {
+            while (true)
+            {
+                TimeSpan delay;
+                lock (_paceGate)
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    delay = (_notBefore > _nextDispatch ? _notBefore : _nextDispatch) - now;
+                    if (delay <= TimeSpan.Zero)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (beforeSend is not null && !beforeSend()) throw new AdoRequestSkippedException();
+                        // Reserve from actual dispatch time, never from an expired slot after a cooldown.
+                        _nextDispatch = DateTimeOffset.UtcNow + _dispatchSpacing;
+                        response = _http.SendAsync(req, buffer ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead, ct);
+                        break;
+                    }
+                }
+                await Task.Delay(delay > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : delay, ct);
+            }
+        }
+        finally { _dispatch.Release(); }
+        return await response;
+    }
+
+    void DeferRequests(TimeSpan delay)
+    {
+        if (delay <= TimeSpan.Zero) return;
+        lock (_paceGate)
+        {
+            var until = DateTimeOffset.UtcNow + delay;
+            if (until > _notBefore) _notBefore = until;
+        }
+    }
+
     async Task<HttpResponseMessage> SendAsync(Func<HttpRequestMessage> build, CancellationToken ct, bool retry = true, bool buffer = true, Func<bool>? beforeSend = null)
     {
         await _throttle.WaitAsync(ct);
@@ -139,14 +186,12 @@ public sealed class AdoClient
         {
             for (var attempt = 0; ; attempt++)
             {
-                var req = build();
-                req.Headers.Authorization = await _getToken(attempt > 0);
-                if (beforeSend is not null && !beforeSend())
-                {
-                    req.Dispose();
-                    throw new AdoRequestSkippedException();
-                }
-                var resp = await _http.SendAsync(req, buffer ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead, ct);
+                using var req = build();
+                req.Headers.Authorization = await _getToken(attempt > 0).WaitAsync(ct);
+                var resp = await DispatchAsync(req, buffer, beforeSend, ct);
+                var retryAfter = resp.Headers.RetryAfter;
+                var delay = retryAfter?.Delta ?? retryAfter?.Date - DateTimeOffset.UtcNow;
+                if (delay is { } pause) DeferRequests(pause);
                 if (resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.NonAuthoritativeInformation) return resp;
                 var status = resp.StatusCode;
                 if (retry && attempt == 0 && status is HttpStatusCode.Unauthorized or HttpStatusCode.NonAuthoritativeInformation)
@@ -156,9 +201,8 @@ public sealed class AdoClient
                 }
                 if (retry && attempt < 2 && ((int)status == 429 || (int)status >= 500))
                 {
-                    var delay = resp.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(2 * (attempt + 1));
+                    if (delay is null) DeferRequests(TimeSpan.FromSeconds(2 * (attempt + 1)));
                     resp.Dispose();
-                    await Task.Delay(delay, ct);
                     continue;
                 }
                 var err = await resp.Content.ReadAsStringAsync(ct);

@@ -660,6 +660,7 @@ await Test("custom chime is an original, non-clipping mono PCM wave under one se
     return Task.CompletedTask;
 });
 
+await AdoClientTests.Run(Test);
 await MergeChecksTests.Run(Test);
 await MergeOrderTests.Run(Test);
 await ReviewerVoteTests.Run(Test);

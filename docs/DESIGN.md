@@ -249,6 +249,17 @@ repaints where possible; a main Refresh deliberately re-sorts surviving rows.
 
 ## Merge preview scheduling
 
+AdoClient spaces production REST dispatches by at least 75 ms (about 13 starts/
+second), retaining the eight-in-flight limit without serializing response waits.
+Read fan-out, automatic restart preflights/PATCH/readback, manual actions and
+transport retries share this admission gate. `Retry-After` delta/date headers
+extend a shared not-before deadline on every response, including HTTP 200 and
+non-replayed writes. Waiters recheck extensions and resume one spaced dispatch
+at a time, never as a catch-up burst. Retries reuse this same wait, not a second
+sleep; success and once-only writes are never replayed. Cancellation and the
+fresh `beforeSend` guard are checked after admission waits. There is no separate
+automatic-restart sleep/timer or randomized priority order.
+
 Full refreshes share lazy exact-ref reads, including fork source repository/project
 identity. Only a preview matching both current source and target commits proves
 Clean or Conflicts. Missing preview commits are recoverable when both current heads

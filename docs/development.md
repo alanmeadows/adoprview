@@ -606,9 +606,16 @@ missing preview commits, both clean/conflict transitions, target churn, repeated
 403s, failed-preflight fairness and superseded errors. Lane membership tests cover
 Needs Human/Waiting to Blocked and back, surviving order, counters, and pointer/
 keyboard action identity in headless Edge without screenshots or live ADO calls.
+`ADO pacing` tests exercise actual dispatch times with injected short spacing
+(other offline clients default to zero), parallel responses, shared Retry-After
+on 200/429/once-only writes, HTTP dates, extended deadlines, cancellation and
+fresh send guards. Production uses a 75 ms minimum; no tests contact ADO.
 
 ```powershell
 $env:ADOPRVIEW_TEST_FILTER = 'merge|restart|conflict|target|preflight|sweep|draft'
+dotnet run --project tests\AdoPrView.Tests -c Release
+Remove-Item Env:\ADOPRVIEW_TEST_FILTER
+$env:ADOPRVIEW_TEST_FILTER = 'ADO pacing'
 dotnet run --project tests\AdoPrView.Tests -c Release
 Remove-Item Env:\ADOPRVIEW_TEST_FILTER
 node --test tests\approval-ui.test.cjs

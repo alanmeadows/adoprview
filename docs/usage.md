@@ -373,6 +373,12 @@ and does not restart queued or unset evaluations. Once ADO finishes, the next
 check uses the latest observed heads rather than replaying intermediate changes.
 The expanded Merge card still offers **Re-check merge**.
 
+All ADO REST requests, including the larger refresh read fan-out, are staggered
+at least 75 ms apart (about 13 starts per second, at most eight in flight).
+ADO's `Retry-After` pauses subsequent requests even when returned with HTTP 200.
+After a pause requests resume spaced apart, not all at once; successful requests
+and once-only writes are not replayed.
+
 The app preserves the existing `PATCH mergeOptions` request. **Accepted** means
 ADO accepted that request; only an ADO read can show **Queued** or a changed
 evaluation. Both parts repeat: every accepted request gets an immediate result
