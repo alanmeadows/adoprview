@@ -497,12 +497,11 @@ test('TikTok rejects unsafe media URLs, ignores stale events and escapes the loc
   assert.doesNotMatch(html, /autoplay|<img src=x/);
 });
 
-test('video shelf follows the selected lane and keeps lane-retained jobs in their rows', () => {
-  for (const [lane, retained] of [['blocked', false], ['waiting', false], ['blocked', true]]) {
+test('video shelf follows current lane membership and keeps matching jobs in their rows', () => {
+  for (const lane of ['blocked', 'waiting', 'needsHuman']) {
     const { hooks, pr, elements, document } = setup();
     hooks.S.lane = lane;
     hooks.S.expanded.add(pr.key);
-    if (retained) hooks.S.laneRetained.add(pr.key);
     document.querySelector('#videoShelf').contains = () => false;
     document.querySelectorAll = selector => selector === '.pr-video' &&
       elements.get('#rows')?.innerHTML.includes(`data-video-key="${pr.key}"`)
@@ -511,7 +510,7 @@ test('video shelf follows the selected lane and keeps lane-retained jobs in thei
       status: 'rendering', message: 'Rendering', evidence: [], coverage: [] });
     hooks.renderRows();
     const shelf = elements.get('#videoShelf').innerHTML;
-    if (retained) {
+    if (lane === pr.lane) {
       assert.equal(shelf, '');
       assert.match(elements.get('#rows').innerHTML, /data-video-key="repo:123"/);
     } else {
@@ -972,6 +971,28 @@ test('a later vote reset or revision change clears earlier ordinary-approval suc
   assert.equal(hooks.S.snap.prs[0].reviewVote.vote, 0);
 });
 
+test('ordinary approval keeps lane and actions in the displayed snapshot until interaction ends', async () => {
+  const { hooks, pr, window, elements } = setup();
+  addReviewVote(pr);
+  hooks.setSnapshot(hooks.S.snap);
+  hooks.S.lane = 'needsHuman';
+  hooks.S.pointerInRows = true;
+  const result = approvedResult(pr);
+  result.pr.lane = 'waiting';
+  result.pr.humanActions = [];
+  window.MockHost.rpc = async () => result;
+  await hooks.onAction('approve', {}, pr.key);
+  assert.equal(hooks.S.snap.prs[0].lane, 'needsHuman');
+  assert.equal(hooks.S.snap.prs[0].reviewVote.vote, 10);
+  assert.equal(hooks.S.pendingSnapshot.prs[0].lane, 'waiting');
+  await hooks.onAction('toggle', {}, pr.key);
+  assert.match(elements.get('#rows').innerHTML, /data-key="repo:123"/);
+  hooks.S.pointerInRows = false;
+  hooks.flushRowUpdates();
+  assert.equal(hooks.S.snap.prs[0].lane, 'waiting');
+  assert.doesNotMatch(elements.get('#rows').innerHTML, /data-key="repo:123"/);
+});
+
 test('ignored drafts are opt-in, excluded from attention and discoverable without write actions', () => {
   const { hooks, pr, elements } = setup();
   pr.isDraft = true;
@@ -995,7 +1016,6 @@ test('back-to-draft pending snapshot suppresses stale row actions and lane reten
   const { hooks, pr } = setup();
   hooks.S.settings.ignoreDrafts = true;
   hooks.S.pendingSnapshot = { prs: [{ ...pr, isDraft: true, isIgnoredDraft: true }] };
-  hooks.S.laneRetained.add(pr.key);
   assert.equal(hooks.baseVisible().length, 0);
   await assert.rejects(hooks.onAction('triage', {}, pr.key), /Draft PRs are ignored/);
   hooks.S.pendingSnapshot = null;
@@ -1279,21 +1299,21 @@ test('Needs Human keeps pending merge diagnostics without promising all machine 
   assert.doesNotMatch(detail, /awaiting ADO result/);
 });
 
-test('merge pill and drawer distinguish previous results from conflict and accepted from queued', () => {
+test('merge pill and drawer show one current recovery status without calling acceptance queued', () => {
   const { hooks, pr, elements } = setup();
   pr.mergeRecheckRequestedAt = '2026-01-01T00:00:00Z';
-  pr.gates.merge = { state: 'na', label: 'Previous result', detail: 'ADO accepted a re-check; no new evaluation observed yet.' };
+  pr.gates.merge = { state: 'na', label: 'Waiting for ADO', detail: 'ADO accepted the request; waiting for an updated merge result.' };
   hooks.setSnapshot({ ...hooks.S.snap, prs: [pr] });
-  assert.match(elements.get('#rows').innerHTML, /pill na click[^>]*data-gate="merge"[^>]*>.*Previous result/);
+  assert.match(elements.get('#rows').innerHTML, /pill na click[^>]*data-gate="merge"[^>]*>.*Waiting for ADO/);
   let detail = hooks.renderDetail(pr);
-  assert.match(detail, /<dt>Merge preview<\/dt><dd>Previous result.*no new evaluation observed yet/);
+  assert.match(detail, /<dt>Merge preview<\/dt><dd>Waiting for ADO.*waiting for an updated merge result/);
   assert.doesNotMatch(detail, /<dd>Queued|<dd>Clean/);
 
-  pr.gates.merge = { state: 'warn', label: 'Earlier conflict', detail: 'ADO reported conflicts for older revisions.' };
+  pr.gates.merge = { state: 'warn', label: 'Retry scheduled', detail: 'Next automatic attempt on a refresh at or after 2026-01-01 01:00:00Z.' };
   hooks.renderRows();
-  assert.match(elements.get('#rows').innerHTML, /pill warn click[^>]*data-gate="merge"[^>]*>.*Earlier conflict/);
+  assert.match(elements.get('#rows').innerHTML, /pill warn click[^>]*data-gate="merge"[^>]*>.*Retry scheduled/);
   detail = hooks.renderDetail(pr);
-  assert.match(detail, /<dt>Merge preview<\/dt><dd>Earlier conflict/);
+  assert.match(detail, /<dt>Merge preview<\/dt><dd>Retry scheduled/);
   assert.match(detail, /data-act="restartMerge"/);
   assert.match(hooks.actionButtons(pr), /data-act="pop"/);
 });
@@ -1503,18 +1523,24 @@ test('merge outcomes are neutral for in-flight skips and explicit on missing con
   assert.match(elements.get('#toasts').children.at(-1).innerHTML, /not confirmed/);
 });
 
-test('active lane filters retain a row that changes lane during actions until explicit Refresh', () => {
+test('active lane filters track current membership in both directions without reordering survivors', () => {
+  for (const lane of ['needsHuman', 'waiting']) {
   const { hooks, pr, elements } = setup();
-  hooks.setSnapshot(hooks.S.snap);
-  hooks.S.lane = 'needsHuman';
+  const second = { ...pr, key: 'repo:456', id: 456, lane };
+  const third = { ...pr, key: 'repo:789', id: 789, lane };
+  const first = { ...pr, lane };
+  hooks.setSnapshot({ ...hooks.S.snap, prs: [first, second, third] });
+  hooks.S.lane = lane;
   hooks.renderRows();
-  hooks.setSnapshot({ ...hooks.S.snap, prs: [{ ...pr, lane: 'waiting' }] });
-  assert.match(elements.get('#rows').innerHTML, /data-key="repo:123"/);
-  assert.match(elements.get('#rows').innerHTML, /row-lane[^>]*>Waiting/);
-  assert.match(elements.get('#statusline').innerHTML, /changed lane stay here/);
-  hooks.setSnapshot({ ...hooks.S.snap, orderRevision: 1 });
-  assert.equal(elements.get('#empty').hidden, false);
+  hooks.setSnapshot({ ...hooks.S.snap, prs: [third, { ...first, lane: 'blocked' }, second] });
   assert.doesNotMatch(elements.get('#rows').innerHTML, /data-key="repo:123"/);
+  assert.ok(elements.get('#rows').innerHTML.indexOf('repo:456') < elements.get('#rows').innerHTML.indexOf('repo:789'));
+  assert.match(elements.get('#laneCounters').innerHTML, new RegExp(`data-lane="${lane}"[^]*?<span class="n">2`));
+  assert.doesNotMatch(elements.get('#statusline').innerHTML, /changed lane stay here/);
+  hooks.setSnapshot({ ...hooks.S.snap, prs: [third, first, second] });
+  assert.match(elements.get('#rows').innerHTML, /data-key="repo:123"/);
+  assert.deepEqual(Array.from(hooks.S.snap.prs, p => p.key), [pr.key, second.key, third.key]);
+  }
 });
 
 test('needed +1 is larger amber on mine or watched PRs; compact after latest-iteration approval, unsupported remains manual', () => {
@@ -1667,7 +1693,6 @@ test('active run panel stays with its own row across lanes, search, repo, scope 
     () => { hooks.S.scope = 'all'; },
   ];
   for (const apply of views) {
-    hooks.S.laneRetained.clear();
     apply();
     hooks.renderRows();
     assert.equal(shelf(), '', 'A run whose PR is loaded must never render outside its row');

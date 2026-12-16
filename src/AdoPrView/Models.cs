@@ -75,7 +75,6 @@ public sealed class PrView
     // Last failed re-check, kept so retry guidance can follow watch-list changes.
     internal string? MergeRecheckFailure { get; set; }
     internal DateTimeOffset MergeRecheckRetryAt { get; set; }
-    internal bool MergeRecheckLimitReached { get; set; }
     internal bool MergeRecheckRetryEligible { get; set; }
     public string? AutoCompleteBy { get; init; }
     public string? MergeStrategy { get; init; }

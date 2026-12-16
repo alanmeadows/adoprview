@@ -59,6 +59,10 @@ enough detail inline that you rarely need to click into ADO.
   ADO has no atomic revision-conditioned vote: post-write races or failed reads
   explicitly report an unconfirmed, possibly recorded vote, without retry or
   rollback. Policy classification comes from refreshed ADO state, not the vote.
+  The frontend overlays only the confirmed vote controls during row interaction;
+  the full readback (including lane/membership/actions) goes through the deferred
+  snapshot path. Title expansion and PoP cannot expose its structural changes
+  early, and a newer pending revision is never replaced by an older vote reply.
 * **Approval provider (optional):** the provider's **+1** action occupies the
   Review slot when offered; otherwise it shows ordinary **Approve**. Ordinary
   approval is also available in expanded **Your ADO review** details.
@@ -161,7 +165,7 @@ real launch.
 | Threads | `GET …/pullrequests/{id}/threads` (system threads ignored) |
 | Review bot state | `GET …/pullrequests/{id}/iterations` + comments by the configured `reviewBot.authorId` containing `Iteration #N` |
 | Failed-gate log tail | `GET build/builds/{id}/timeline` → failed Task `log.id`; `GET build/builds/{id}/logs` (lineCount); `GET …/logs/{logId}?startLine=&endLine=` |
-| Merge re-check | Shared exact-target `GET git/repositories/{repo}/refs?filter=heads/{target}`; scheduled stale checks or a target-change/forced sweep issue fresh PR GET + `PATCH pullrequests/{id} {mergeOptions}` (ADO "Restart merge"); skip `queued`/`notSet`, and skip `conflicts` for automatic requests |
+| Merge re-check | Shared exact source/target ref reads; stale previews or an explicit forced sweep issue fresh PR GET + `PATCH pullrequests/{id} {mergeOptions}` (ADO "Restart merge") + immediate GET; normal refreshes keep fetching results between spaced requests. Never restart `queued`/`notSet` or automatically restart current conflicts |
 | Auto-complete | `PATCH pullrequests/{id} {autoCompleteSetBy:{id:me}, completionOptions:{mergeStrategy:squash, deleteSourceBranch:true, transitionWorkItems:true}}` |
 | Ordinary reviewer approval | Fresh identity/PR/latest iteration/source and target ref GETs; one nonretrying `PUT …/pullrequests/{id}/reviewers/{authenticatedUserId} {id:authenticatedUserId, vote:10}`; reviewer GET plus fresh PR/iteration/ref read-back |
 | Cancel auto-complete | `PATCH … {autoCompleteSetBy:{id:"00000000-…"}}` |
@@ -241,51 +245,76 @@ single-row updates and automatic merge sweeps. New keys append; removed/hidden
 rows disappear. Lane changes update each row's colored lane label and the header
 counts in place. Per-section lane headings are replaced by truthful per-row
 labels, so a lane transition cannot silently move an active row or leave it under
-the wrong heading. An active lane filter retains displayed PRs that change lane
-until an explicit Refresh/filter change, with current lane labels, live counters
-and an explanatory status message. Filters preserve relative order. Expansion and scroll survive
+the wrong heading. Active lane filters use current membership: a PR leaving the
+selected lane disappears and a returning PR reappears in its surviving-key position.
+Pointer/keyboard interaction defers the newest snapshot until interaction ends,
+keeping the displayed action bound to its PR. Filters preserve relative order. Expansion and scroll survive
 repaints where possible; a main Refresh deliberately re-sorts surviving rows.
 
 ## Merge preview scheduling
 
-Full refreshes share lazy ref-read tasks, keyed by org/project/repo ID and exact
-case-sensitive target ref. Missing preview target commits are stale when the
-current head is known; missing/failed ref reads are explicit unverified warnings,
-not clean previews. Ref reads recover on the next poll without waiting for the
-merge interval. Retained known refs allow detection when a merge removes the last
-watched PR on a target. Removing a configured repo removes its target baselines.
+AdoClient spaces production REST dispatches by at least 75 ms (about 13 starts/
+second), retaining the eight-in-flight limit without serializing response waits.
+Read fan-out, automatic restart preflights/PATCH/readback, manual actions and
+transport retries share this admission gate. `Retry-After` delta/date headers
+extend a shared not-before deadline on every response, including HTTP 200 and
+non-replayed writes. Waiters recheck extensions and resume one spaced dispatch
+at a time, never as a catch-up burst. Relative deadlines use the monotonic
+Stopwatch clock, and the next slot starts after synchronous HTTP send startup
+returns, without awaiting the response. Retries reuse this same wait, not a second
+sleep; success and once-only writes are never replayed. Cancellation and the
+fresh `beforeSend` guard are checked after admission waits. There is no separate
+automatic-restart sleep/timer or randomized priority order.
 
-At the configured merge cadence, stale previews are restarted. Successful target
-head changes coalesce into one sweep generation across all monitored active,
-non-hidden eligible PRs, whether stale or formerly clean. No disappearance/lane-change
-heuristic is used; external merges and ordinary target pushes are both covered.
-Each PR handles a sweep generation at most once after successful submission.
-Failed/incomplete PR reads and in-flight evaluations defer that work until a later
-refresh. Unchanged refs do not create new sweep generations.
+All REST responses expose headers before body buffering, so Retry-After takes
+effect even while a JSON/text body is slow or stalled. Buffered requests retain
+one HTTP timeout across headers and body, the configured buffer size limit,
+caller cancellation and response disposal on failure. Bounded streaming retains
+its existing header-only HTTP timeout and explicit caller-controlled body reads;
+once-only merge PATCH responses are not buffered.
 
-One automatic eligibility rule excludes observed `conflicts` from cadence,
-forced sweeps and retries, and is checked again after the fresh pre-write GET.
-Conflict observations consume deferred sweep
-generations without erasing real error diagnostics. Normal read-only refreshes
-still observe source-push recomputation; non-conflict results restore ordinary
-eligibility. Deliberate manual Re-check Merge is not subject to this exclusion.
+Full refreshes share lazy exact-ref reads, including fork source repository/project
+identity. Only a preview matching both current source and target commits proves
+Clean or Conflicts. Missing preview commits are recoverable when both current heads
+are verified; missing/failed ref reads are explicit errors, never clean evidence.
+Ref reads recover on the next poll without waiting for the merge interval.
+
+Automatic restarts cover only active, monitored mine/watched PRs, excluding hidden
+and ignored drafts. Source/target movement makes only affected previews eligible;
+it does not sweep unrelated current previews. Target churn coalesces behind an
+unanswered accepted request's cooldown. Explicit merge sweeps additionally request
+current clean previews once, with bounded failure recovery, not recurring writes.
+Current conflicts consume deferred sweep work and are never automatically restarted.
+Older or missing-evidence conflicts can recover after a fresh preflight verifies
+both current heads. Deliberate manual Re-check Merge can recheck current conflicts.
+
+At most four attempts run per refresh. Never-attempted rows go first, then oldest
+attempt time, with stale conflicts preferred on ties. Failed preflights count for
+fairness too. The first accepted retry waits one configured merge cadence; after
+two attempts on the same pair, recurring stale recovery waits three cadences.
+There is no permanent two-attempt dead end. Initial failures wait at least one
+refresh interval; repeated failures/preflight errors use the slow interval.
+Unknown manual heads never reset the pair's retry history. Fresh successful
+evidence superseding a failed attempt clears its obsolete error.
 
 Full refresh, single-PR refresh and manual merge restarts share the refresh gate.
 Writes are sequential and use AdoClient's shared throttle. A fresh PR read
 revalidates active/in-flight state, then a single non-transport-retried PATCH
 resends only the existing `mergeOptions`, never completion options. One subsequent
-PR GET observes the result; PATCH is a trigger, not a separately polled operation.
+PR GET immediately observes the result. Every normal refresh independently fetches
+the PR result and current refs between restart requests, including while queued.
+PATCH acceptance is only a trigger, not proof of queueing or recomputation.
 No local pending timer masks authoritative PR reads. Request timestamps and
 cadence prevent old stale results from immediately causing another restart.
 Post-trigger read failures are reported independently of write acceptance and
-do not accelerate retries. Failed writes retain their error and
-retry no earlier than the next normal refresh interval, after another fresh PR
-read. Raw queued/notSet statuses are never restarted; notSet is unset, not proof
+do not accelerate retries. Retry attempts always repeat fresh preflight and
+one non-replayed PATCH, followed by immediate readback. Raw queued/notSet statuses are never restarted; notSet is unset, not proof
 of a running job.
 
 The status line reports actual submitted/queued/unknown/error counts. Merge gate
-tooltips and expanded details show target-read failures, last request time,
-pending outcomes and explicit retry failures. Stale alone never claims a job was
+tooltips and expanded details distinguish Queued, Waiting for ADO, Retry scheduled,
+and Check error, with the next attempt time and last accepted request. They do not
+repeat old clean/conflict prose as if it were the current result. Stale alone never claims a job was
 queued. None of this changes approval, policy or auto-complete behavior, and
 automatic sweeps never advance the UI's order revision.
 

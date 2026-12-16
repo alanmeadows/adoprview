@@ -192,8 +192,8 @@ requirement and no warnings or waits are invented.
   counts remain live; new PRs append and removed/hidden PRs disappear. Refresh
   restores Needs Human / Blocked / Waiting priority, then newest Updated
   within each lane. Search and lane/repo filters do not re-sort.
-  If a displayed PR changes lane while a lane filter is active, it stays
-  accessible with its new lane label until Refresh or you change a filter;
+  If a displayed PR changes lane while a lane filter is active, it leaves that
+  view once pointer/keyboard interaction ends; returning PRs regain their stable position;
   the header counts always reflect current status.
 
 ## Merge-order analysis
@@ -208,7 +208,7 @@ requirement and no warnings or waits are invented.
    guessed `main`, and never retargets a PR.
 3. The lane count can be higher than the eligible count: it includes other
    repositories, PRs targeting non-default branches, and visible skipped
-   rows such as drafts. Rows retained from other lanes don't count. If the
+   rows such as drafts. Rows from other lanes don't count. If the
    default branch isn't known, refresh or check it in Azure DevOps. Narrow the
    filters if more than 12 PRs are eligible.
 
@@ -369,13 +369,16 @@ your browser.
 
 The app compares the commits ADO evaluated with the current source and target
 branch heads. A matching preview can be **Clean** or **Conflicts**; only a
-matching conflict is a merge blocker. **Previous result** means an older
-preview was clean, and **Earlier conflict** means an older preview conflicted.
-Neither tells you whether the current commits merge. Missing commit evidence
-or a ref-read failure is **Unverified**.
+matching conflict is a merge blocker. Otherwise one current status explains
+recovery: **Retry scheduled**, **Waiting for ADO** after acceptance, **Queued**
+only when ADO actually reports queued, or **Check error** with the failure.
+Unmonitored/unverifiable previews can be **Unverified**. An older preview never
+proves that the current commits merge.
 
 The dashboard publishes before making automatic re-check requests. Each normal
-refresh can process up to four eligible PRs, prioritizing **Earlier conflict**.
+refresh can process up to four eligible PRs, taking never-attempted/longest-waiting
+rows first and prioritizing older conflicts on ties, so failed requests cannot
+starve other PRs.
 Automatic requests are limited to your and watched authors' active, monitored
 PRs, excluding hidden PRs and ignored drafts. A source or target change affects
 only the PRs whose preview no longer matches. The app skips current conflicts
@@ -383,15 +386,26 @@ and does not restart queued or unset evaluations. Once ADO finishes, the next
 check uses the latest observed heads rather than replaying intermediate changes.
 The expanded Merge card still offers **Re-check merge**.
 
+All ADO REST requests, including the larger refresh read fan-out, are staggered
+at least 75 ms apart (about 13 starts per second, at most eight in flight).
+ADO's `Retry-After` pauses subsequent requests even when returned with HTTP 200.
+After a pause requests resume spaced apart, not all at once; successful requests
+and once-only writes are not replayed.
+
 The app preserves the existing `PATCH mergeOptions` request. **Accepted** means
 ADO accepted that request; only an ADO read can show **Queued** or a changed
-evaluation. If the read is unchanged, the previous preview stays visible.
-Automatic re-checks make at most two attempts for the same source/target pair.
-Manual re-checks with unverified branch heads do not reset that automatic budget;
-only a verified different source/target pair starts a new budget.
-An accepted but unchanged result waits the configured merge retry interval
-(10 minutes by default); a failed write waits at least one refresh interval.
-Errors and request timestamps appear in the Merge card.
+evaluation. Both parts repeat: every accepted request gets an immediate result
+readback, and every normal refresh keeps fetching the PR's result and current
+branch heads between requests, including while queued. If the result stays
+unverified, another request waits the configured merge interval (10 minutes by
+default). After two attempts on the same source/target pair, recovery continues
+every three merge intervals (30 minutes by default), rather than stopping.
+Failed writes/preflights initially wait at least one refresh interval; repeated
+failures use the slow interval. Unknown manual heads do not reset that history.
+Queued/unset jobs are fetched but never restarted. Current Clean/Conflicts stops
+stale recovery; an explicit sweep of current clean previews is not repeated
+indefinitely. Next attempt time, errors and request timestamps appear in the
+Merge card; a newer verified result clears superseded attempt errors.
 
 An earlier, pending, or unverified preview does not suppress available human
 actions. Build, policy, and review blockers still take precedence, as do

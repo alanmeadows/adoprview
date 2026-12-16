@@ -56,7 +56,6 @@ const S = {
   runHistoryOpen: new Set(),
   activeKeys: new Set(),
   lane: null,
-  laneRetained: new Set(),
   scope: 'all',
   repo: '',
   q: '',
@@ -354,7 +353,6 @@ function setSnapshot(snap) {
     return;
   }
   S.pendingSnapshot = null;
-  if (revision !== S.orderRevision) S.laneRetained.clear();
   S.snap = snap;
   S.rowOrder = order;
   S.orderRevision = revision;
@@ -419,15 +417,13 @@ function renderStatus() {
   parts.push(`<span>${mergeOrderTableStatus()}</span>`);
   if (s.mergeCheckStatus) parts.push(`<span>${esc(s.mergeCheckStatus)}</span>`);
   if (S.pendingSnapshot || S.rowsPending || S.runRelocations.size) parts.push('<span>Table updates paused while interacting with rows</span>');
-  if (S.lane && vis.some(p => S.laneRetained.has(p.key) && p.lane !== S.lane))
-    parts.push('<span>Rows that changed lane stay here until Refresh or a filter change</span>');
   if (s.error) parts.push(`<span class="err">⚠ ${esc(s.error)}</span>`);
   for (const e of s.repoErrors || []) parts.push(`<span class="err">⚠ ${esc(e)}</span>`);
   $('#statusline').innerHTML = parts.join('<span class="small">·</span>');
 }
 
 function laneVisible(prs) {
-  return S.lane ? prs.filter(p => !ignoredDraft(p) && (p.lane === S.lane || S.laneRetained.has(p.key))) : prs;
+  return S.lane ? prs.filter(p => !ignoredDraft(p) && p.lane === S.lane) : prs;
 }
 
 function renderRows(whenIdle = false) {
@@ -513,7 +509,6 @@ function renderRowsContent(whenIdle = false) {
   }
   if (S.lane === 'completed') return renderCompletedRows();
   const shown = mergeOrderSorted(laneVisible(vis));
-  if (S.lane) shown.forEach(p => S.laneRetained.add(p.key));
   if (!shown.length) {
     rows.innerHTML = '';
     empty.hidden = false;
@@ -1776,9 +1771,13 @@ async function onAction(act, el, key) {
               Object.keys(expected).some(k => k !== 'vote' && expected[k] !== target[k]) ||
               !Array.isArray(updated.reviewers) || !Array.isArray(updated.humanActions) || !updated.gates)
             throw new Error('ADO approval read-back was not confirmed. ADO may have recorded your vote; refresh and check the PR before retrying.');
-          S.snap = { ...S.snap, prs: S.snap.prs.map(pr => pr.key === key ? updated : pr) };
-          if (S.pendingSnapshot) S.pendingSnapshot = { ...S.pendingSnapshot, prs: S.pendingSnapshot.prs.map(pr =>
-            pr.key === key && JSON.stringify(pr.reviewVote?.target) === JSON.stringify(expected) ? updated : pr) };
+          const current = S.pendingSnapshot || S.snap;
+          if (current.prs.some(pr => pr.key === key && JSON.stringify(pr.reviewVote?.target) === JSON.stringify(expected)))
+            setSnapshot({ ...current, prs: current.prs.map(pr => pr.key === key ? updated : pr) });
+          // A vote can update in place; lane, membership and other structural readback wait for idle.
+          S.snap = { ...S.snap, prs: S.snap.prs.map(pr =>
+            pr.key === key && JSON.stringify(pr.reviewVote?.target) === JSON.stringify(expected)
+              ? { ...pr, reviewVote: updated.reviewVote } : pr) };
           S.reviewVotes.set(key, { kind: 'confirmed', message: result.message });
           toast(result.message);
         } catch (e) {
@@ -2524,7 +2523,7 @@ function wire() {
     const d = e.target.closest('[data-dact]');
     if (d) { e.preventDefault(); onDrawerAction(d.dataset.dact, d); return; }
     const lane = e.target.closest('[data-lane]');
-    if (lane) { S.lane = S.lane === lane.dataset.lane ? null : lane.dataset.lane; S.laneRetained.clear(); render(); return; }
+    if (lane) { S.lane = S.lane === lane.dataset.lane ? null : lane.dataset.lane; render(); return; }
     const a = e.target.closest('[data-act]');
     if (!a) return;
     if (e.target.closest('a[href]') && a.dataset.act === 'toggle') return;
@@ -2533,14 +2532,13 @@ function wire() {
     const key = a.closest('.pr[data-key]')?.dataset.key;
     onAction(a.dataset.act, a, key).catch((err) => toast(err.message || String(err), 'error'));
   });
-  $('#search').addEventListener('input', (e) => { S.q = e.target.value; S.laneRetained.clear(); render(); });
-  $('#repoFilter').addEventListener('change', (e) => { S.repo = e.target.value; S.laneRetained.clear(); render(); });
+  $('#search').addEventListener('input', (e) => { S.q = e.target.value; render(); });
+  $('#repoFilter').addEventListener('change', (e) => { S.repo = e.target.value; render(); });
   $('#scope').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-scope]');
     if (!b) return;
     if (b.dataset.scope === 'drafts' || S.scope === 'drafts') S.lane = null;
     S.scope = b.dataset.scope;
-    S.laneRetained.clear();
     $('#scope').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
     render();
     if (SCOPES.includes(S.scope))
