@@ -60,6 +60,37 @@ internal static class MergeOrderTests
                 rows["key:7"] is { Status: "blocked", BlockedBy: ["key:1", "key:2"] },
                 "Incorrect conflict or unmet ancestor evidence");
         });
+        await test("merge order keeps twelve root comparisons separate from the cumulative trial budget", async () =>
+        {
+            var candidates = Enumerable.Range(1, 12).Select(i =>
+                new MergeOrderCandidate($"p{i}", $"key:{i}", $"H{i}", "root", "squash", true)).ToArray();
+            var proposal = System.Text.Json.JsonSerializer.Serialize(new { order = candidates.Select(c => c.Id) });
+            var rows = new Dictionary<string, MergeOrderRow>();
+            var attempts = new HashSet<(string Tip, string Head)>();
+            var git = new TrialGit((tip, head) =>
+            {
+                Check(attempts.Add((tip, head)), "Repeated a cached Git merge on an unchanged tip");
+                return head == "H1" ? new(null, "conflict") : new(tip + "/" + head, "merged");
+            });
+            var result = await MergeOrderService.PlanAndTrialAsync("root", candidates, rows, git,
+                new TrialValidator(_ => throw new InvalidOperationException("Go called after fallback"), new("unavailable", "no Go")),
+                (_, _, _) => Task.FromResult(proposal), (_, _, _) => { }, _ => { }, default);
+            Check(result.Order.SequenceEqual(candidates.Skip(1).Select(c => c.Key)) &&
+                result.Order.All(key => rows[key].Status == "gitOnly") &&
+                rows["key:1"] is { Status: "conflict", TargetStatus: "conflict", ConflictAfterStep: 11 },
+                $"Only {result.Order.Length} of 11 clean peers ranked, or the conflict was not retried on the last prefix");
+            Check(attempts.Contains(("root/H2/H3/H4/H5/H6/H7/H8/H9/H10/H11", "H12")), "Last rank reused the wrong tip");
+
+            rows.Clear();
+            var checks = 0;
+            await MergeOrderService.PlanAndTrialAsync("root", candidates, rows,
+                new TrialGit((tip, head) => new(tip + "/" + head, "merged")), new TrialValidator(commit =>
+                {
+                    if (commit != "root") checks++;
+                    return commit.EndsWith("/H1") || commit.EndsWith("/H2") ? new("checkFailed", "fixture") : new("passed", "");
+                }), (_, _, _) => Task.FromResult(proposal), (_, _, _) => { }, _ => { }, default);
+            Check(checks == 24, $"Expected exactly 24 cumulative Go checks under retry pressure, saw {checks}");
+        });
         await test("merge order compares target and prefix conflicts without eliminating a viable later merge", async () =>
         {
             MergeOrderCandidate[] candidates = [new("p1", "a", "A", "root", "squash", true),

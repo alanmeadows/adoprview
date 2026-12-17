@@ -369,8 +369,8 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             remaining = [.. remaining.OrderBy(c => Array.IndexOf(preference, c.Id))];
             var included = new HashSet<string>(StringComparer.Ordinal);
             var attemptsOnTip = remaining.Where(c => rows.ContainsKey(c.Key)).Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
-            var merges = targetTrials.Count;
-            while (merges < MaxTrials)
+            // Target comparisons are bounded by MaxCandidates, not charged against cumulative trials.
+            while (trials < MaxTrials)
             {
                 var c = remaining.FirstOrDefault(p => !attemptsOnTip.Contains(p.Id) && dependencies[p.Id].IsSubsetOf(included) &&
                     (gitOnlyReason is null || !goFailed.Contains(p.Key)));
@@ -379,7 +379,6 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 attemptsOnTip.Add(c.Id);
                 progress(order.Count(key => rows[key].Status == "passed"), order.Count, ++trials);
                 var attempt = order.Count == 0 ? targetTrials[c.Key] : await TryMergeAsync(git, tip, c, ct);
-                if (order.Count != 0) merges++;
                 if (attempt.Commit is null)
                 {
                     rows[c.Key] = Unranked(c, attempt, order.Count);
