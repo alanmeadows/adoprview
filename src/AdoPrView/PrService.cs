@@ -355,7 +355,7 @@ public sealed partial class PrService
     void ReplaceOne(PrView updated, int scheduledMergeChecks = 0)
     {
         var current = Current;
-        var list = Sort(current.Prs.Select(p => p.Key == updated.Key ? updated : RefreshLocalTarget(p, updated)).Where(p => p.IsActive));
+        var list = Sort(current.Prs.Select(p => p.Key == updated.Key ? updated : RefreshLocalHeads(p, updated)).Where(p => p.IsActive));
         var now = _time.GetUtcNow();
         var moved = ToCompleted(updated, now - CompletedWindow, now);
         PublishRows(current, list, moved is null ? current.Completed : MergeCompleted(current.Completed.Append(moved), list), scheduledMergeChecks);

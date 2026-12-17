@@ -21,17 +21,20 @@ public sealed partial class PrService : IAsyncDisposable
     internal Func<ProcessStartInfo, CancellationToken, Task<MergeOrderCommand>> LocalFetch { get; init; } =
         (info, ct) => MergeOrderProcess.RunAsync(info, ct);
 
+    static LocalRepo? LocalRepository(PrView pr) =>
+        Identity(pr) is { } id ? new(id.Org, id.Project, id.Repo) : null;
+
     LocalPair? LocalCandidate(PrView pr)
     {
         if (_localStop.IsCancellationRequested || pr.Error is not null || pr.IsFork || pr.MergeCheckError is not null ||
             pr.MergeStatus is not ("succeeded" or "conflicts") || PreviewFreshness(pr) == MergeFreshness.Current ||
-            CurrentPins(pr) is not { Source.Length: 40, Target.Length: 40 } pins || Identity(pr) is not { } id ||
+            CurrentPins(pr) is not { Source.Length: 40, Target.Length: 40 } pins || LocalRepository(pr) is not { } id ||
             !Monitored(pr) || !pr.IsMine && !WatchedAuthor(pr.IsMine, pr.Author, _store.Current.Whitelist)) return null;
         var configured = _store.Current.Repos.FirstOrDefault(r => r.Key == RepoRef.KeyFor(pr.Org, pr.Project, pr.Repo));
         if (configured is null ||
             configured.RepoId is not null && (!Guid.TryParse(configured.RepoId, out var repo) || repo != id.Repo) ||
             configured.ProjectId is not null && (!Guid.TryParse(configured.ProjectId, out var project) || project != id.Project)) return null;
-        return new(new(id.Org, id.Project, id.Repo), pins);
+        return new(id, pins);
     }
 
     Gate? LocalGate(PrView pr)
@@ -42,14 +45,29 @@ public sealed partial class PrService : IAsyncDisposable
         return entry.Result;
     }
 
-    // A single-row refresh can supersede a shared target while Git is still working on other rows.
-    PrView RefreshLocalTarget(PrView pr, PrView updated)
+    // In a stack, a child's target is its parent's source. Only the fork's target belongs to this repo.
+    PrView RefreshLocalHeads(PrView pr, PrView updated)
     {
-        if (pr.LocalMerge is null || pr.TargetRef != updated.TargetRef || pr.CurrentTargetCommit == updated.CurrentTargetCommit ||
-            !(updated.CurrentTargetRead > pr.CurrentTargetRead) || Identity(pr) != Identity(updated)) return pr;
+        if (pr.LocalMerge is null || pr.IsFork || LocalRepository(pr) is not { } repo || LocalRepository(updated) != repo)
+            return pr;
+
+        MergeHeadRead? NewerHead(string branch, long? previous, string? commit)
+        {
+            if (branch == updated.TargetBranch && updated.CurrentTargetRead is long targetRead && targetRead > previous &&
+                updated.CurrentTargetCommit is { } target && target != commit) return new(target, targetRead);
+            if (!updated.IsFork && branch == updated.SourceBranch && updated.CurrentSourceRead is long sourceRead &&
+                sourceRead > previous && updated.CurrentSourceCommit is { } source && source != commit) return new(source, sourceRead);
+            return null;
+        }
+
+        var source = NewerHead(pr.SourceBranch, pr.CurrentSourceRead, pr.CurrentSourceCommit);
+        var target = NewerHead(pr.TargetBranch, pr.CurrentTargetRead, pr.CurrentTargetCommit);
+        if (source is null && target is null) return pr;
         var copy = pr.CopyForMergeCheck();
-        copy.CurrentTargetCommit = updated.CurrentTargetCommit;
-        copy.CurrentTargetRead = updated.CurrentTargetRead;
+        if (source is { } s) (copy.CurrentSourceCommit, copy.CurrentSourceRead) = (s.Commit, s.Sequence);
+        if (target is { } t) (copy.CurrentTargetCommit, copy.CurrentTargetRead) = (t.Commit, t.Sequence);
+        if (copy.ReviewVote is { Target: not null } vote)
+            copy.ReviewVote = vote with { CanApprove = false, Target = null, Detail = "A branch changed. Refresh this PR before approving." };
         ApplyMergeCheckState(copy, freshObservation: false);
         Classify(copy);
         return copy;

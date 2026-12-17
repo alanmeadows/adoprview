@@ -111,7 +111,7 @@ public sealed partial class PrService
         var targetRef = S(json["targetRefName"]);
         var sourceRef = S(json["sourceRefName"]);
         pr.CurrentSourceCommit = pr.CurrentTargetCommit = pr.MergeCheckError = null;
-        pr.CurrentTargetRead = null;
+        pr.CurrentSourceRead = pr.CurrentTargetRead = null;
         if (targetRef != pr.TargetRef || Branch(sourceRef) != pr.SourceBranch || (json["forkSource"] is not null) != pr.IsFork)
         {
             pr.MergeCheckError = "PR branches changed; refresh the PR before re-checking its merge preview.";
@@ -128,6 +128,7 @@ public sealed partial class PrService
         pr.CurrentTargetCommit = targetHead?.Commit;
         pr.CurrentTargetRead = targetHead?.Sequence;
         pr.CurrentSourceCommit = sourceHead?.Commit;
+        pr.CurrentSourceRead = sourceHead?.Sequence;
         pr.MergeCheckError = sourceError is null ? targetError : targetError is null ? sourceError : $"{targetError} {sourceError}";
 
         async Task<(MergeHeadRead? Head, string? Error)> ReadHead(string side, string branchApi, string repoId, string branchRef)
@@ -353,7 +354,7 @@ public sealed partial class PrService
         {
             pr.MergeCheckError = $"ADO accepted the merge re-check, but PR read-back failed: {ex.Message}.";
             pr.CurrentSourceCommit = pr.CurrentTargetCommit = null;
-            pr.CurrentTargetRead = null;
+            pr.CurrentSourceRead = pr.CurrentTargetRead = null;
             return new(true, pr.MergeCheckError);
         }
         ApplyMergeCheckState(pr);

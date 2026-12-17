@@ -285,7 +285,11 @@ up to 16 distinct pairs per batch. It verifies the ADO remote, fetches unique
 SHAs into bounded negotiation refs in a session-owned bare repo, and runs
 `merge-tree --write-tree` independently against each target. No checkout,
 commit, validation or model is involved. The worker takes the refresh gate only
-to publish matching results against the latest rows. **Local conflict** blocks;
+to publish matching results against the latest rows. A single-row read of a
+shared branch updates matching local source or target pins by read sequence,
+including stacked PRs. Fork sources stay separate. A changed pin invalidates
+the approval target without changing iteration or ADO preview evidence.
+**Local conflict** blocks;
 **Local clean** is advisory. A current ADO result always wins. Pending and
 cached local answers suppress automatic restarts, not GETs or explicit actions.
 Local errors back off for one merge cadence and leave ADO recovery available.
