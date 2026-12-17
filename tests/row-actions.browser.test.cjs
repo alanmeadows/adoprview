@@ -4741,7 +4741,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
       try {
         await click(await elementPoint('#settingsBtn')); await frame();
         await evaluate(`window.readDraftFields=()=>({
-          ...Object.fromEntries(['triageInstructions','refreshSeconds','mergeCheckMinutes','completedHistoryLimit','mergeStrategy',
+          ...Object.fromEntries(['triageInstructions','refreshSeconds','mergeCheckMinutes','mergeOrderGoTimeoutMinutes','completedHistoryLimit','mergeStrategy',
             ...(document.querySelector('#additionalTriageInstructions')?['additionalTriageInstructions']:[])].map(id=>[id,document.getElementById(id).value])),
           ...Object.fromEntries(['notifications','sound','ignoreDrafts','deleteSourceBranch','transitionWorkItems'].map(id=>[id,document.getElementById(id).checked])),
           nativeRepoDirectories:Object.fromEntries([...document.querySelectorAll('[data-native-repo]')].map(e=>[e.dataset.nativeRepo,e.value]))
@@ -4750,6 +4750,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
         if(document.querySelector('#additionalTriageInstructions'))document.querySelector('#additionalTriageInstructions').value='Unsaved additive instructions\\n';
         document.querySelector('#refreshSeconds').value='333';
         document.querySelector('#mergeCheckMinutes').value='23';
+        document.querySelector('#mergeOrderGoTimeoutMinutes').value='27';
         document.querySelector('#completedHistoryLimit').value='0';
         document.querySelector('#mergeStrategy').value='rebase';
         for(const id of ['notifications','sound','deleteSourceBranch','transitionWorkItems'])document.getElementById(id).checked=false;
@@ -4775,22 +4776,25 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
           document.querySelector('#wlInput').value='Unsubmitted author';`);
         await click(await elementPoint('[data-dact="save"]')); await frame();
         await assertDraft(); await assertCommitted(saved);
+        assert.equal(await evaluate('window.draftWrites[0].params.settings.mergeOrderGoTimeoutMinutes'), 27);
         assert.equal(await evaluate(`document.querySelector('#repoUrl').value`), 'invalid draft URL');
         assert.equal(await evaluate(`document.querySelector('#wlInput').value`), 'Unsubmitted author');
         assert.equal(await evaluate(`document.querySelectorAll('#toasts .toast.error').length`), 1);
         assert.match(await evaluate(`document.querySelector('#toasts').textContent`), /Synthetic saveSettings write failed/);
         assert.doesNotMatch(await evaluate(`document.querySelector('#toasts').textContent`), /Settings saved/);
-        await evaluate(`document.querySelector('#refreshSeconds').value='334';window.expectedDraftFields=window.readDraftFields();
+        await evaluate(`document.querySelector('#refreshSeconds').value='334';document.querySelector('#mergeOrderGoTimeoutMinutes').value='31';
+          window.expectedDraftFields=window.readDraftFields();
           window.denyDraftMethod='';document.querySelector('#toasts').replaceChildren();`);
         await click(await elementPoint('[data-dact="save"]')); await frame();
         const expected = await evaluate('window.expectedDraftFields');
-        const committed = { ...saved, ...expected, refreshSeconds: 334, mergeCheckMinutes: 23, completedHistoryLimit: 0,
+        const committed = { ...saved, ...expected, refreshSeconds: 334, mergeCheckMinutes: 23, mergeOrderGoTimeoutMinutes: 31, completedHistoryLimit: 0,
           autoComplete: { ...saved.autoComplete, mergeStrategy: expected.mergeStrategy,
             deleteSourceBranch: expected.deleteSourceBranch, transitionWorkItems: expected.transitionWorkItems } };
         for (const name of ['mergeStrategy','deleteSourceBranch','transitionWorkItems']) delete committed[name];
         await assertDraft(); await assertCommitted(committed);
         assert.match(await evaluate(`document.querySelector('#toasts').textContent`), /Settings saved/);
         assert.equal(await evaluate(`window.draftWrites[1].params.settings.refreshSeconds`), 334, 'Retry uses corrected preserved input');
+        assert.equal(await evaluate('window.draftWrites[1].params.settings.mergeOrderGoTimeoutMinutes'), 31);
 
         const injection = await send('Page.addScriptToEvaluateOnNewDocument', { source: `
           Object.defineProperty(window,'MockHost',{configurable:true,set(host){
@@ -4812,6 +4816,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
           assert.deepEqual(await evaluate('S.settings'), committed, 'Fresh boot reads only confirmed synthetic host settings');
           assert.equal(await evaluate(`document.querySelector('#triageInstructions').value`), 'Unsaved Custom Ask\n');
           assert.equal(await evaluate(`document.querySelector('#refreshSeconds').value`), '334');
+          assert.equal(await evaluate(`document.querySelector('#mergeOrderGoTimeoutMinutes').value`), '31');
           assert.equal(await evaluate(`document.querySelector('#completedHistoryLimit').value`), '0');
           assert.equal(await evaluate(`document.querySelector('[data-native-repo]').value`), Object.values(committed.nativeRepoDirectories)[0]);
           assert.equal(await evaluate(`S.settings.wslDistro`), 'Legacy-Ubuntu');
@@ -4867,6 +4872,8 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
         await evaluate('closeDrawer();openDrawer()'); await frame();
         assert.equal(await evaluate(`document.querySelector('#triageInstructions').value`), saved.triageInstructions || '');
         assert.equal(await evaluate(`document.querySelector('#refreshSeconds').value`), '120', 'Unrelated successes never committed polling drafts');
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderGoTimeoutMinutes').value`), String(saved.mergeOrderGoTimeoutMinutes),
+          'Unrelated successes never committed the Go timeout draft');
       });
     });
 
@@ -4908,14 +4915,17 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
         await click(await elementPoint('[data-dact="save"]')); await frame();
         await evaluate(`document.querySelector('#triageInstructions').value='Newer Custom Ask';
           document.querySelector('#refreshSeconds').value='334';
+          document.querySelector('#mergeOrderGoTimeoutMinutes').value='32';
           document.querySelector('#mergeStrategy').value='squash';
           document.querySelector('#notifications').checked=true;
           renderDrawer();`);
         await finishWrite();
         assert.equal(await evaluate('S.settings.triageInstructions'), 'Unsaved Custom Ask\n');
         assert.equal(await evaluate('S.settings.refreshSeconds'), 333);
+        assert.equal(await evaluate('S.settings.mergeOrderGoTimeoutMinutes'), 27);
         assert.equal(await evaluate(`document.querySelector('#triageInstructions').value`), 'Newer Custom Ask');
         assert.equal(await evaluate(`document.querySelector('#refreshSeconds').value`), '334');
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderGoTimeoutMinutes').value`), '32');
         assert.equal(await evaluate(`document.querySelector('#mergeStrategy').value`), 'squash');
         assert.equal(await evaluate(`document.querySelector('#notifications').checked`), true);
         assert.equal(await evaluate(`document.querySelector('#repoUrl').value`), 'Unsubmitted repository URL');
