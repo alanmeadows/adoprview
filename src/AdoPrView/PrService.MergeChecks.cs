@@ -66,6 +66,17 @@ public sealed partial class PrService
                 ? new("na", "Waiting for ADO", $"ADO accepted the request; waiting for an updated merge result. {retry}")
                 : new("warn", automatic ? "Retry scheduled" : "Unverified",
                     $"The current source and target revisions have not been verified by ADO. {retry}");
+        if (pr.LocalMerge is { } local && CurrentPins(pr) is { } pins)
+        {
+            var description = local.State switch
+            {
+                "fail" => "Local Git found merge conflicts.",
+                "na" => "Local Git found no conflicts. This is not ADO approval or a policy check.",
+                "pending" => "Checking for conflicts with local Git.",
+                _ => $"{local.Detail} The local check will retry on a later refresh. {retry}",
+            };
+            unverified = local with { Detail = $"{description} {pr.SourceBranch} ({pins.Source[..12]}) into {pr.TargetBranch} ({pins.Target[..12]}). ADO reported '{pr.MergeStatus}' without a matching preview for these commits." };
+        }
         Gate gate = pr.MergeStatus switch
         {
             "failure" => new("fail", "Failed", pr.MergeFailure),
@@ -100,8 +111,8 @@ public sealed partial class PrService
         var targetRef = S(json["targetRefName"]);
         var sourceRef = S(json["sourceRefName"]);
         pr.CurrentSourceCommit = pr.CurrentTargetCommit = pr.MergeCheckError = null;
-        pr.CurrentTargetRead = null;
-        if (targetRef != pr.TargetRef || Branch(sourceRef) != pr.SourceBranch)
+        pr.CurrentSourceRead = pr.CurrentTargetRead = null;
+        if (targetRef != pr.TargetRef || Branch(sourceRef) != pr.SourceBranch || (json["forkSource"] is not null) != pr.IsFork)
         {
             pr.MergeCheckError = "PR branches changed; refresh the PR before re-checking its merge preview.";
             return;
@@ -117,6 +128,7 @@ public sealed partial class PrService
         pr.CurrentTargetCommit = targetHead?.Commit;
         pr.CurrentTargetRead = targetHead?.Sequence;
         pr.CurrentSourceCommit = sourceHead?.Commit;
+        pr.CurrentSourceRead = sourceHead?.Sequence;
         pr.MergeCheckError = sourceError is null ? targetError : targetError is null ? sourceError : $"{targetError} {sourceError}";
 
         async Task<(MergeHeadRead? Head, string? Error)> ReadHead(string side, string branchApi, string repoId, string branchRef)
@@ -157,6 +169,7 @@ public sealed partial class PrService
         pr.MergeRecheckPending = pr.MergeStatus == "queued";
         pr.MergeRecheckFailure = check.Error;
         pr.MergeRecheckRetryAt = check.NextAttempt;
+        pr.LocalMerge = LocalGate(pr);
         pr.MergeRecheckRetryEligible = Monitored(pr) && CanAutomaticallyRecheck(pr) && NeedsAutomaticCheck(pr, check);
         SetMergeRecheckError(pr);
     }
@@ -170,10 +183,14 @@ public sealed partial class PrService
     static bool CanAutomaticallyRecheck(PrView pr) => CurrentPins(pr) is not null && TerminalMerge(pr.MergeStatus) &&
         (pr.MergeStatus != "conflicts" || PreviewFreshness(pr) != MergeFreshness.Current);
 
-    bool NeedsAutomaticCheck(PrView pr, MergeCheck check) => check.ForceHandled < _mergeForce ||
-        (check.Error is not null && check.Attempts < MergeFastAttempts && check.Failures < MergeFastAttempts &&
-            check.AttemptedPins == CurrentPins(pr) && check.AttemptedObservation == ObserveMerge(pr)) ||
-        (pr.MergeStatus is "succeeded" or "conflicts" && PreviewFreshness(pr) != MergeFreshness.Current);
+    bool NeedsAutomaticCheck(PrView pr, MergeCheck check)
+    {
+        if (check.ForceHandled < _mergeForce) return true;
+        if (pr.LocalMerge is { State: not "warn" }) return false;
+        return (check.Error is not null && check.Attempts < MergeFastAttempts && check.Failures < MergeFastAttempts &&
+                check.AttemptedPins == CurrentPins(pr) && check.AttemptedObservation == ObserveMerge(pr)) ||
+            (pr.MergeStatus is "succeeded" or "conflicts" && PreviewFreshness(pr) != MergeFreshness.Current);
+    }
 
     bool AutomaticCheckDue(PrView pr, MergeCheck check)
     {
@@ -187,6 +204,11 @@ public sealed partial class PrService
     List<PrView> PlanMergeChecks(List<PrView> prs, bool force)
     {
         if (force) _mergeForce++;
+        if (_localResults.Count > 256)
+        {
+            var active = prs.Select(LocalCandidate).OfType<LocalPair>().ToHashSet();
+            foreach (var key in _localResults.Keys.Where(k => !active.Contains(k))) _localResults.Remove(key);
+        }
         foreach (var pr in prs.Where(p => p.Error is null && Monitored(p)))
         {
             ApplyMergeCheckState(pr);
@@ -332,12 +354,13 @@ public sealed partial class PrService
         {
             pr.MergeCheckError = $"ADO accepted the merge re-check, but PR read-back failed: {ex.Message}.";
             pr.CurrentSourceCommit = pr.CurrentTargetCommit = null;
-            pr.CurrentTargetRead = null;
+            pr.CurrentSourceRead = pr.CurrentTargetRead = null;
             return new(true, pr.MergeCheckError);
         }
         ApplyMergeCheckState(pr);
         return new(true, pr.MergeRecheckPending ? $"ADO accepted the merge re-check for !{pr.Id} and reports it queued."
             : pr.MergeRecheckAwaitingEvidence ? $"ADO accepted the merge re-check for !{pr.Id}; no new evaluation observed yet."
+            : pr.LocalMerge is not null ? $"ADO accepted the merge re-check for !{pr.Id}; its preview still does not match both heads."
             : $"ADO accepted the merge re-check for !{pr.Id}. Latest observed preview: {MergeGate(pr).Label}.");
     }
 

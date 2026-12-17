@@ -215,6 +215,10 @@ main { flex: 1; overflow: auto; padding: 0 20px 28px; container-type: inline-siz
   border: 1px solid transparent;
 }
 .pill span { overflow: hidden; text-overflow: ellipsis; }
+.pill[data-gate="merge"] {
+  height: auto; min-height: 22px; padding: 2px 5px; white-space: normal;
+  line-height: 14px; text-align: center; overflow-wrap: anywhere;
+}
 .pill i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
 .pill.ok { color: var(--ready); background: var(--ok-bg); }
 .pill.fail { color: var(--blocked); background: var(--fail-bg); border-color: color-mix(in srgb, var(--blocked) 30%, var(--border)); }

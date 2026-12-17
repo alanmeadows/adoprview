@@ -169,6 +169,7 @@ public sealed class MainWindow : Window, IApprovalUi
                         await _explain.DisposeAsync();
                         await _investigation.DisposeAsync();
                         await _mergeOrder.DisposeAsync();
+                        await _prs.DisposeAsync();
                         _pop.Dispose();
                         _attentionSound.Dispose();
                     });

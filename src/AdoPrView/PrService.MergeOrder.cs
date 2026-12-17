@@ -81,10 +81,13 @@ public sealed partial class PrService
     internal Task<PinnedPr> ReadMergeOrderPinAsync(PrView pr, CancellationToken ct) =>
         ExplainContext.ReadPinAsync(_ado, pr, ct, requireActive: true, ignoreDrafts: true, allowFork: true, verifyPreviewSource: false);
 
-    internal async Task<(string Url, string Authorization)> ReadMergeOrderRemoteAsync(PrView pr, MergeOrderGroup group, CancellationToken ct)
+    internal Task<(string Url, string Authorization)> ReadMergeOrderRemoteAsync(PrView pr, MergeOrderGroup group, CancellationToken ct) =>
+        ReadGitRemoteAsync(pr, group, requireDefault: true, ct);
+
+    async Task<(string Url, string Authorization)> ReadGitRemoteAsync(PrView pr, MergeOrderGroup group, bool requireDefault, CancellationToken ct)
     {
         var repo = await ReadMergeOrderRepoAsync(group, ct);
-        RequireDefaultBranch(repo, group);
+        if (requireDefault) RequireDefaultBranch(repo, group);
         var configured = _store.Current.Repos.SingleOrDefault(r =>
             r.Key == $"{pr.Org}/{pr.Project}/{pr.Repo}".ToLowerInvariant());
         if (configured is null) throw new InvalidOperationException("The repository is no longer configured.");

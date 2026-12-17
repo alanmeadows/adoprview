@@ -52,9 +52,11 @@ public sealed partial class PrService
         {
             pr.IsIgnoredDraft = _store.Current.IgnoreDrafts && pr.IsDraft;
             var watchFlipped = pr.IsWatched != wasWatched.Contains(pr);
+            var localExpired = pr.LocalMerge is not null && LocalCandidate(pr) is null;
+            if (localExpired) pr.LocalMerge = null;
             if (watchFlipped) SetMergeRecheckError(pr);
             // Views that failed to load keep their fallback lane until enrichment succeeds.
-            if (pr.IsIgnoredDraft || watchFlipped && pr.Error is null) Classify(pr);
+            if (pr.IsIgnoredDraft || (watchFlipped || localExpired) && pr.Error is null) Classify(pr);
         }
         if (_approval is not null)
         {
@@ -63,7 +65,13 @@ public sealed partial class PrService
         }
         s.ApprovalProviderError = _approvalError;
         Snapshot previous;
-        lock (_snapGate) { previous = _snapshot; s.Revision = previous.Revision + 1; _snapshot = s; }
+        lock (_snapGate)
+        {
+            previous = _snapshot;
+            s.Revision = previous.Revision + 1;
+            _snapshot = s;
+            StartLocalChecks(s);
+        }
         NotifyLaneChanges(previous, s);
         Changed?.Invoke(s);
     }
@@ -86,7 +94,10 @@ public sealed partial class PrService
             LaneChanged?.Invoke(change.Pr, change.Previous);
     }
 
-    public void ApplyMonitoringSettings() => Publish(Current);
+    public void ApplyMonitoringSettings()
+    {
+        lock (_snapGate) Publish(_snapshot);
+    }
 
     static string Esc(string s) => Uri.EscapeDataString(s);
     static string Api(string org, string project) => $"https://dev.azure.com/{Esc(org)}/{Esc(project)}/_apis/";
@@ -344,12 +355,17 @@ public sealed partial class PrService
     void ReplaceOne(PrView updated, int scheduledMergeChecks = 0)
     {
         var current = Current;
-        var list = Sort(current.Prs.Select(p => p.Key == updated.Key ? updated : p).Where(p => p.IsActive));
+        var list = Sort(current.Prs.Select(p => p.Key == updated.Key ? updated : RefreshLocalHeads(p, updated)).Where(p => p.IsActive));
         var now = _time.GetUtcNow();
         var moved = ToCompleted(updated, now - CompletedWindow, now);
+        PublishRows(current, list, moved is null ? current.Completed : MergeCompleted(current.Completed.Append(moved), list), scheduledMergeChecks);
+    }
+
+    void PublishRows(Snapshot current, List<PrView> list, List<CompletedPr> completed, int scheduledMergeChecks = 0)
+    {
         Publish(new Snapshot { Prs = list, LastRefresh = current.LastRefresh, Refreshing = current.Refreshing, Error = current.Error,
             Me = current.Me, RepoErrors = current.RepoErrors, MergeCheckStatus = MergeCheckSummary(list, scheduledMergeChecks), OrderRevision = current.OrderRevision,
-            Completed = moved is null ? current.Completed : MergeCompleted(current.Completed.Append(moved), list),
+            Completed = completed,
             CompletedWarnings = current.CompletedWarnings, DefaultBranches = current.DefaultBranches });
     }
 
@@ -732,6 +748,7 @@ public sealed partial class PrService
         if (merge.State == "fail")
             v.Blockers.Add(v.MergeStatus switch
             {
+                _ when v.LocalMerge?.State == "fail" && PreviewFreshness(v) != MergeFreshness.Current => $"Local Git found merge conflicts with {v.TargetBranch}",
                 "conflicts" => $"Merge conflicts with {v.TargetBranch}",
                 "failure" => "Merge failed: " + (v.MergeFailure ?? "unknown"),
                 _ => "Merge rejected by policy",

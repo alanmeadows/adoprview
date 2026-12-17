@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http.Headers;
@@ -16,6 +17,9 @@ static class MergeChecksTests
 
     public static async Task Run(Func<string, Func<Task>, Task> test)
     {
+        await test("dashboard local merge checks batch real Git, reuse exact pairs and defer to ADO", LocalMergeAsync);
+        await test("dashboard local merge follows stacked branch reads during an in-flight batch and excludes fork sources", LocalStackAsync);
+        await test("dashboard local merge drops obsolete work, reports fetch errors and cancels on exit", LocalMergeLifetimeAsync);
         await test("ignored drafts skip attention, detailed reads and merge writes while non-drafts retain classification", async () =>
         {
             using var f = new Fixture();
@@ -1508,6 +1512,234 @@ static class MergeChecksTests
         });
     }
 
+    const string GitRepo = "git-fixture";
+    const string GitRepoId = "12345678-0000-4000-8000-123456789abc";
+    const string GitProjectId = "23456789-0000-4000-8000-123456789abc";
+    static string RepoId(string repo) => repo == GitRepo ? GitRepoId : repo + "-id";
+    static string ProjectId(string repo) => repo == GitRepo ? GitProjectId : "project-id";
+
+    static async Task LocalMergeAsync()
+    {
+        var root = Directory.CreateTempSubdirectory("ado-dashboard-test-").FullName;
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var ct = limit.Token;
+        var source = new MergeOrderGit(root);
+        async Task<string> Git(params string[] args)
+        {
+            var result = await source.RunAsync(args, ct);
+            Check(result.ExitCode == 0, $"{args[0]}: {result.Error}");
+            return result.Text;
+        }
+        async Task<string> Commit(string file, string value)
+        {
+            File.WriteAllText(Path.Combine(root, file), value);
+            await Git("add", file);
+            await Git("commit", "-m", value);
+            return await Git("rev-parse", "HEAD");
+        }
+        string? cache = null;
+        var fetches = 0;
+        try
+        {
+            await Git("init", "--template=", "--initial-branch=main", "--object-format=sha1");
+            var baseline = await Commit("shared", "base");
+            var main = await Commit("shared", "target");
+            await Git("checkout", "-b", "topic", baseline);
+            var conflict = await Commit("shared", "source");
+            await Git("checkout", "-b", "independent", baseline);
+            var clean = await Commit("other", "independent");
+            using var f = new Fixture(async (info, token) =>
+            {
+                // Replace just the checked HTTPS transport. Exercise production refspecs and verification.
+                var url = info.ArgumentList.IndexOf("--") + 1;
+                Check(info.ArgumentList[url] == $"https://dev.azure.com/offline/project/_git/{GitRepo}" &&
+                    info.Environment["GIT_ALLOW_PROTOCOL"] == "https", "Unverified remote");
+                if (++fetches == 1)
+                {
+                    cache = info.WorkingDirectory;
+                    Check(info.ArgumentList.Count - url == 4, "Expected three distinct pins in one fetch");
+                }
+                else Check(info.WorkingDirectory == cache && Directory.Exists(Path.Combine(cache, "refs", "adoprview")),
+                    "Changed tips lost the previous bare repository and its negotiation refs");
+                info.ArgumentList[url] = root;
+                info.Environment["GIT_CONFIG_COUNT"] = "0";
+                info.Environment["GIT_ALLOW_PROTOCOL"] = "file";
+                return await MergeOrderProcess.RunAsync(info, token);
+            });
+            await using var service = f.Service;
+            var mine = f.Add(GitRepo); mine.Source = mine.SourcePreview = conflict; mine.Preview = baseline;
+            var watched = f.Add(GitRepo, 2); watched.Source = watched.SourcePreview = clean;
+            watched.Preview = baseline; watched.MergeStatus = "conflicts"; watched.Author = "friend";
+            f.Store.Current.Whitelist.Add("friend");
+            var other = f.Add(GitRepo, 3); other.Author = "other"; other.Target = "topic-1";
+            var duplicate = f.Add(GitRepo, 4); duplicate.Source = conflict;
+            var hidden = f.Add(GitRepo, 5); f.Store.Current.Hidden.Add(hidden.Key);
+            var draft = f.Add(GitRepo, 6); draft.Draft = true; f.Store.Current.IgnoreDrafts = true;
+            f.Heads[GitRepo] = main;
+            async Task Refresh()
+            {
+                await service.RefreshAsync();
+                await service.LocalChecks.WaitAsync(ct);
+                Check(service.Current.Error is null, service.Current.Error ?? "");
+            }
+            await Refresh();
+            var blocked = f.View(mine);
+            Check(blocked.Lane == Lane.Blocked && blocked.Gates["merge"].Label == "Local conflict" &&
+                blocked.Blockers.Single().Contains("Local Git") && blocked.MergeStatus == "succeeded" &&
+                blocked.LastMergeTargetCommit == baseline && !blocked.MergeRecheckPending && blocked.MergeRecheckRequestedAt is null,
+                "Stale ADO success masked a real conflict or Git invented ADO evidence: " + blocked.Gates["merge"]);
+            Check(f.View(watched).Lane == Lane.NeedsHuman && f.View(watched).Gates["merge"] is { State: "na", Label: "Local clean" } &&
+                f.View(duplicate).Lane == Lane.Blocked && f.View(other).LocalMerge is null && f.View(hidden).LocalMerge is null &&
+                f.View(draft).LocalMerge is null, "Wrong watched, duplicate or unmonitored evidence");
+            f.Clock.Advance(TimeSpan.FromHours(1));
+            f.Policies.Add(JsonNode.Parse("""{"evaluationId":"ci","status":"rejected","configuration":{"isBlocking":true,"type":{"id":"0609b952-1397-4640-95ec-e00a01b2c241","displayName":"Build"}}}"""));
+            await Refresh();
+            Check(f.View(watched).Lane == Lane.Blocked && f.View(watched).Gates["merge"].Label == "Local clean" &&
+                f.View(watched).Gates["build"].State == "fail", "Local clean overrode a failed policy");
+            Check(fetches == 1 && f.Patches.Count == 0 && f.Reads(mine) == 2, "Warm poll fetched or PATCHed instead of reading");
+            f.Policies.Clear();
+            await Refresh();
+            mine.Source = clean;
+            await service.RefreshOneAsync(other.Key);
+            Check(f.View(mine).CurrentSourceCommit == clean && f.View(mine).Gates["merge"].Label == "Local clean" &&
+                f.View(mine).Lane == Lane.NeedsHuman && f.View(duplicate).Lane == Lane.Blocked && fetches == 1,
+                "Refreshing a child left its parent blocked on a cached conflict for the old source");
+            mine.Source = conflict;
+            await service.RefreshOneAsync(other.Key);
+            Check(f.View(mine).Lane == Lane.Blocked && fetches == 1, "A returning source did not reuse its cached conflict");
+            f.Heads[GitRepo] = baseline;
+            mine.Preview = main;
+            await service.RefreshOneAsync(mine.Key);
+            await service.LocalChecks.WaitAsync(ct);
+            Check(f.View(mine).Gates["merge"].Label == "Local clean" && f.View(mine).Lane == Lane.NeedsHuman &&
+                f.View(duplicate).Gates["merge"].Label == "Local clean" && fetches == 2,
+                "A single-row refresh observed a shared target move but retained a false conflict");
+            f.Heads[GitRepo] = main;
+            mine.Preview = baseline;
+            watched.Source = await Commit("shared", "new source");
+            await Refresh();
+            Check(f.View(watched).Lane == Lane.Blocked && f.View(mine).Lane == Lane.Blocked && fetches == 3,
+                "New source did not enter Blocked or returning pair was not reused");
+            f.Complete(mine);
+            watched.MergeStatus = "rejectedByPolicy";
+            await Refresh();
+            Check(f.View(mine).Gates["merge"].Label == "Clean" && f.View(watched).Gates["merge"].Label == "Rejected" &&
+                f.View(watched).Lane == Lane.Blocked && fetches == 3, "Git superseded fresh ADO or rejection");
+            f.HeadFailure = HttpStatusCode.Forbidden;
+            await Refresh();
+            Check(f.View(duplicate).LocalMerge is null && f.View(duplicate).Gates["merge"].Label == "Check error",
+                "Unknown heads reused a conflict");
+            f.HeadFailure = null;
+            await Refresh();
+            Check((await service.RestartMergeAsync(duplicate.Key)).Requested && f.Patches.SequenceEqual([duplicate.Key]) &&
+                f.View(duplicate).Gates["merge"].Label == "Queued", "Local answer blocked explicit ADO re-check");
+            Check(await Git("status", "--porcelain") == "" && await Git("rev-parse", "HEAD") == watched.Source,
+                "Git check modified the source checkout");
+        }
+        finally { await MergeOrderGit.DeleteOwnedDirectoryAsync(root); }
+        Check(cache is not null && !Directory.Exists(cache), "Bare cache survived service shutdown");
+    }
+
+    static async Task LocalStackAsync()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fetches = new List<string[]>();
+        using var f = new Fixture(async (info, token) =>
+        {
+            fetches.Add(info.ArgumentList.Where(a => a.StartsWith('+')).Select(a => a[1..41]).ToArray());
+            if (fetches.Count == 1)
+            {
+                entered.SetResult();
+                await release.Task.WaitAsync(token);
+            }
+            return new(1, [], "", false);
+        });
+        await using var service = f.Service;
+        var parent = f.Add(GitRepo); parent.Source = parent.SourcePreview = Fixture.New;
+        var child = f.Add(GitRepo, 2); child.Target = parent.Branch; child.Source = new string('c', 40);
+        var fork = f.Add(GitRepo, 3); fork.Fork = "fork"; fork.Branch = parent.Branch;
+        fork.Author = "other"; fork.Source = new string('d', 40);
+        f.Heads[GitRepo] = new string('e', 40);
+        await service.RefreshAsync().WaitAsync(ct);
+        await entered.Task.WaitAsync(ct);
+        var previous = f.View(parent);
+        previous.ReviewVote = new("me", "Offline", 0, true, "", new("me", parent.Source, f.Heads[GitRepo],
+            "refs/heads/" + parent.Branch, "refs/heads/main", 1, 0));
+        parent.Source = new string('f', 40);
+        await service.RefreshOneAsync(child.Key).WaitAsync(ct);
+        var changed = f.View(parent);
+        Check(changed.CurrentSourceCommit == parent.Source && previous.CurrentSourceCommit == Fixture.New &&
+            changed.LastMergeSourceCommit == Fixture.New && changed.MergeOrderSourceCommit == previous.MergeOrderSourceCommit &&
+            changed.ReviewVote is { CanApprove: false, Target: null } && f.Reads(parent) == 1,
+            "A child's target read did not update its parent's live source separately from PR and approval evidence");
+        await service.RefreshOneAsync(fork.Key).WaitAsync(ct);
+        Check(f.View(parent).CurrentSourceCommit == parent.Source && f.View(child).CurrentTargetCommit == parent.Source,
+            "Same-named fork source replaced the target repository's branch");
+        parent.Source = new string('1', 40);
+        await service.RefreshOneAsync(parent.Key).WaitAsync(ct);
+        Check(f.View(child).CurrentTargetCommit == parent.Source, "A parent source read did not advance the child's target");
+        release.SetResult();
+        await service.LocalChecks.WaitAsync(ct);
+        Check(fetches.Count == 2 && fetches[1].ToHashSet().SetEquals([parent.Source, child.Source, f.Heads[GitRepo]]) &&
+            f.View(parent).Gates["merge"].Label == "Git error" && f.View(child).Gates["merge"].Label == "Git error" &&
+            f.Patches.Count == 0, "Obsolete batch applied to moved pins or intermediate revisions were fetched");
+    }
+
+    static async Task LocalMergeLifetimeAsync()
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = limit.Token;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fetches = 0;
+        using var f = new Fixture(async (_, token) =>
+        {
+            if (++fetches == 1)
+            {
+                entered.SetResult();
+                await release.Task.WaitAsync(token);
+            }
+            if (fetches == 3)
+            {
+                stopping.SetResult();
+                await Task.Delay(Timeout.Infinite, token);
+            }
+            return new(1, [], "private transport output", false);
+        });
+        await using var service = f.Service;
+        var mine = f.Add(GitRepo); mine.Preview = Fixture.New;
+        var friend = f.Add(GitRepo, 2); friend.Author = "friend"; friend.Preview = Fixture.New;
+        f.Store.Current.Whitelist.Add("friend");
+        await service.RefreshAsync().WaitAsync(ct);
+        await entered.Task.WaitAsync(ct);
+        Check(f.View(mine).Gates["merge"].Label == "Checking Git", "Local work not visible");
+        f.Store.Current.Whitelist.Clear();
+        service.ApplyMonitoringSettings();
+        f.Complete(mine);
+        await service.RefreshOneAsync(mine.Key).WaitAsync(ct);
+        release.SetResult();
+        await service.LocalChecks.WaitAsync(ct);
+        Check(f.View(mine).Gates["merge"].Label == "Clean" && f.View(friend).LocalMerge is null && fetches == 1,
+            "Late fetch replaced fresh ADO or updated a no-longer-watched PR");
+        mine.Preview = Fixture.New;
+        await service.RefreshAsync();
+        await service.LocalChecks.WaitAsync(ct);
+        Check(f.View(mine).Gates["merge"] is { State: "warn", Label: "Git error", Detail: { } detail } &&
+            detail.Contains("could not fetch") && !detail.Contains("private"), "Failed fetch was hidden, trusted or leaked output");
+        f.ReturnQueued = false;
+        await service.RefreshAsync();
+        Check(fetches == 2 && f.Patches.SequenceEqual([mine.Key]), "Git failure did not back off and leave ADO recovery available");
+        mine.Source = new string('c', 40);
+        await service.RefreshAsync();
+        await stopping.Task.WaitAsync(ct);
+        await service.DisposeAsync().AsTask().WaitAsync(ct);
+        Check(f.View(mine).LocalMerge?.State == "pending", "Shutdown published obsolete work");
+    }
+
     sealed class Clock : TimeProvider
     {
         DateTimeOffset _now = new(2026, 11, 1, 0, 0, 0, TimeSpan.Zero);
@@ -1525,11 +1757,13 @@ static class MergeChecksTests
     {
         public string Repo = repo;
         public int Id = id;
-        public string Key => $"{Repo}-id:{Id}";
+        public string Key => $"{RepoId(Repo)}:{Id}";
         public string Status = "active";
         public string MergeStatus = "succeeded";
         public string? MergeFailure;
         public string Source = Fixture.Old;
+        public string Branch = "topic-" + id;
+        public string Target = "main";
         public string? SourcePreview = Fixture.Old;
         public string? Fork;
         public string? Preview = Fixture.Old;
@@ -1539,11 +1773,11 @@ static class MergeChecksTests
         public JsonNode Json() => new JsonObject
         {
             ["pullRequestId"] = Id, ["title"] = "Offline PR " + Id, ["status"] = Status, ["isDraft"] = Draft, ["closedDate"] = Closed,
-            ["mergeStatus"] = MergeStatus, ["sourceRefName"] = "refs/heads/topic-" + Id, ["targetRefName"] = "refs/heads/main",
+            ["mergeStatus"] = MergeStatus, ["sourceRefName"] = "refs/heads/" + Branch, ["targetRefName"] = "refs/heads/" + Target,
             ["mergeFailureMessage"] = MergeFailure,
             ["createdBy"] = new JsonObject { ["id"] = Author, ["displayName"] = Author },
-            ["repository"] = new JsonObject { ["id"] = Repo + "-id", ["name"] = Repo,
-                ["project"] = new JsonObject { ["id"] = "project-id" } },
+            ["repository"] = new JsonObject { ["id"] = RepoId(Repo), ["name"] = Repo,
+                ["project"] = new JsonObject { ["id"] = ProjectId(Repo) } },
             ["forkSource"] = Fork is null ? null : new JsonObject { ["repository"] = new JsonObject
                 { ["id"] = Fork + "-id", ["project"] = new JsonObject { ["id"] = "fork-project-id" } } },
             ["lastMergeTargetCommit"] = Preview is null ? null : new JsonObject { ["commitId"] = Preview },
@@ -1596,7 +1830,7 @@ static class MergeChecksTests
         public int HeadReads => _headReads;
         readonly HttpClient _http;
 
-        public Fixture()
+        public Fixture(Func<ProcessStartInfo, CancellationToken, Task<MergeOrderCommand>>? fetch = null)
         {
             _http = new(this, disposeHandler: false);
             var ado = new AdoClient(_http, async _ =>
@@ -1604,7 +1838,7 @@ static class MergeChecksTests
                 if (Interlocked.Exchange(ref BeforeToken, null) is { } hold) await hold();
                 return new AuthenticationHeaderValue("Bearer", "offline");
             });
-            Service = new(ado, Store, Clock);
+            Service = new(ado, Store, Clock) { LocalFetch = fetch ?? ((_, _) => throw new Exception("Unexpected Git fetch")) };
         }
 
         public PullRequest Add(string repo = "repo-one", int id = 1)
@@ -1612,7 +1846,7 @@ static class MergeChecksTests
             if (!Heads.ContainsKey(repo))
             {
                 Heads[repo] = Old;
-                Store.Current.Repos.Add(new RepoRef { Org = "offline", Project = "project", Repo = repo, RepoId = repo + "-id", ProjectId = "project-id" });
+                Store.Current.Repos.Add(new RepoRef { Org = "offline", Project = "project", Repo = repo, RepoId = RepoId(repo), ProjectId = ProjectId(repo) });
             }
             var pr = new PullRequest(repo, id); _prs.Add(pr); return pr;
         }
@@ -1645,8 +1879,11 @@ static class MergeChecksTests
             else
             {
                 var tail = path.Split("/repositories/")[1].Split('/');
-                var repo = tail[0].EndsWith("-id") ? tail[0][..^3] : tail[0];
-                if (tail[1] == "refs")
+                var repo = tail[0] == GitRepoId ? GitRepo : tail[0].EndsWith("-id") ? tail[0][..^3] : tail[0];
+                if (tail.Length == 1 && repo == GitRepo)
+                    result = new JsonObject { ["id"] = GitRepoId, ["project"] = new JsonObject { ["id"] = GitProjectId },
+                        ["remoteUrl"] = $"https://offline@dev.azure.com/offline/project/_git/{GitRepo}" };
+                else if (tail[1] == "refs")
                 {
                     Check(Uri.UnescapeDataString(uri.Query).StartsWith("?filter=heads/"), "Wrong ref filter");
                     var branch = Uri.UnescapeDataString(uri.Query).Split('&')[0]["?filter=heads/".Length..];
@@ -1657,7 +1894,7 @@ static class MergeChecksTests
                     if (branch == "main") commit = Heads[repo];
                     else
                     {
-                        var owner = _prs.Single(p => (p.Fork ?? p.Repo) == repo && branch == $"topic-{p.Id}");
+                        var owner = _prs.Single(p => (p.Fork ?? p.Repo) == repo && branch == p.Branch);
                         if (owner.Fork is not null)
                         {
                             Check(path.StartsWith("/offline/fork-project-id/"), "Fork project scope was lost");

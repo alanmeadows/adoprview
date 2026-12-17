@@ -404,6 +404,31 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
 
     const mergeRows = () => evaluate(`[...document.querySelectorAll('#rows > .pr')].map(p=>[p.dataset.key,p.querySelector('[data-merge-rank]')?.textContent||''])`);
     const clickControl = async selector => { await click(await elementPoint(selector)); await frame(); };
+    await t.test('dashboard local merge labels fit and inspect evidence without requesting an ADO write', async () => {
+      await reset();
+      const gates = [['fail', 'Local conflict'], ['na', 'Local clean'], ['pending', 'Checking Git'],
+        ['warn', 'Git error'], ['na', 'Waiting for ADO'], ['warn', 'Retry scheduled']];
+      try {
+        await evaluate(`{
+          const first=window.baseline.prs.find(p=>p.id===101);
+          const prs=${JSON.stringify(gates)}.map(([state,label],i)=>({...first,id:i+1,key:'test:'+i,
+            lane:state==='fail'?'blocked':'needsHuman',gates:{...first.gates,merge:{state,label,
+              detail:'Local Git checked topic into main (0123456789ab). ADO preview is not current.'}}}));
+          setSnapshot({...window.baseline,prs});
+        }`);
+        await frame();
+        const cells = await evaluate(`[...document.querySelectorAll('#rows [data-gate="merge"]')].map(pill=>{
+          const text=pill.querySelector('span');
+          return [text.textContent,[pill,text].every(el=>el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight)];
+        })`);
+        assert.deepEqual(cells.sort(), gates.map(([, label]) => [label, true]).sort());
+        await clickControl('#rows [data-gate="merge"].fail');
+        assert.match(await evaluate(`document.querySelector('#rows .detail').textContent`), /Local conflict.*Local Git checked topic into main/s);
+        assert.equal(await evaluate(`!!document.querySelector('#rows .detail [data-act="restartMerge"]')`), true);
+        assert.deepEqual(await calls(), []);
+      } finally { await reset(); }
+    });
+
     await t.test('Needs Human merge order consumes the native bridge snapshot', async () => {
       const envelope = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
       const first = '00000000-0000-0000-0000-000000000002:1', second = '00000000-0000-0000-0000-000000000002:2';
