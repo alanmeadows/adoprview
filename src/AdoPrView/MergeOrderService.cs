@@ -223,7 +223,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             }
             catch (InvalidOperationException) { return Result("stale", "The visible Needs Human group changed. Refresh and rerun."); }
             ct.ThrowIfCancellationRequested();
-            return Result("complete", !outcome.GoStarted ? "No clean Git step to validate. Copilot and Go validation skipped."
+            return Result("complete", !outcome.GoStarted ? "Copilot and Go validation skipped."
                 : gitOnlyReason is not null ? "Go vet not verified: " + gitOnlyReason
                 : "Local simulation on pinned commits, not Azure DevOps approval.");
         }
@@ -305,7 +305,8 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
     internal static async Task<MergeOrderPlan> PlanAndTrialAsync(string @base, MergeOrderCandidate[] candidates,
         Dictionary<string, MergeOrderRow> rows, IMergeOrderGit git, IMergeOrderValidator validator,
         Func<string[], MergeOrderHint[], CancellationToken, Task<string>> propose, Action<int, int, int> progress,
-        Action<string> diagnostic, CancellationToken ct, Action<string>? onGitOnly = null, Action<string>? onStage = null)
+        Action<string> diagnostic, CancellationToken ct, Action<string>? onGitOnly = null, Action<string>? onStage = null,
+        TimeSpan? planningTimeout = null)
     {
         var order = new List<string>();
         var planner = "notRun";
@@ -314,7 +315,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         var goStarted = false;
         var targetTrials = new Dictionary<string, MergeOrderTrial>(StringComparer.Ordinal);
         using var planning = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        planning.CancelAfter(TimeSpan.FromMinutes(2));
+        planning.CancelAfter(planningTimeout ?? TimeSpan.FromMinutes(2));
         var planToken = planning.Token;
         var goFailed = new HashSet<string>(rows.Values.Where(row => row.Status == "checkFailed").Select(row => row.Key), StringComparer.Ordinal);
         try
@@ -437,7 +438,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         }
         catch (OperationCanceledException) when (planToken.IsCancellationRequested && !ct.IsCancellationRequested)
         {
-            // No merge can be attempted without a complete ancestry graph.
+            throw new InvalidOperationException("Local Git planning timed out before merge trials. Narrow the Needs Human filters and retry. No ranks were assigned.");
         }
         foreach (var c in candidates.Where(c => !rows.ContainsKey(c.Key)))
             rows[c.Key] = new(c.Key, "notChecked", "Not checked within the analysis budget.", c.Strategy, c.Assumed);

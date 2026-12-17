@@ -60,6 +60,29 @@ internal static class MergeOrderTests
                 rows["key:7"] is { Status: "blocked", BlockedBy: ["key:1", "key:2"] },
                 "Incorrect conflict or unmet ancestor evidence");
         });
+        await test("merge order reports planning timeout without implying a merge conflict", async () =>
+        {
+            var rows = new Dictionary<string, MergeOrderRow>();
+            var git = new TrialGit((_, _) => throw new InvalidOperationException("Unexpected trial"), paths: async token =>
+            {
+                await Task.Delay(Timeout.Infinite, token);
+                return [];
+            });
+            using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try
+            {
+                await MergeOrderService.PlanAndTrialAsync("root", [new("p1", "a", "A", "root", "squash", true)], rows, git,
+                    new TrialValidator(_ => throw new InvalidOperationException("Unexpected Go check")),
+                    (_, _, _) => throw new InvalidOperationException("Unexpected proposal"), (_, _, _) => { }, _ => { },
+                    guard.Token, planningTimeout: TimeSpan.FromMilliseconds(20));
+                throw new InvalidOperationException("Planning timeout returned an order");
+            }
+            catch (InvalidOperationException ex)
+            {
+                Check(ex.Message.Contains("planning timed out before merge trials") && rows.Count == 0,
+                    "Inconclusive planning was reported as merge evidence");
+            }
+        });
         await test("merge order keeps twelve root comparisons separate from the cumulative trial budget", async () =>
         {
             var candidates = Enumerable.Range(1, 12).Select(i =>
@@ -673,10 +696,12 @@ internal static class MergeOrderTests
         }
     }
 
-    sealed class TrialGit(Func<string, string, MergeOrderTrial> merge, Func<string, string, bool>? ancestor = null) : IMergeOrderGit
+    sealed class TrialGit(Func<string, string, MergeOrderTrial> merge, Func<string, string, bool>? ancestor = null,
+        Func<CancellationToken, Task<HashSet<string>>>? paths = null) : IMergeOrderGit
     {
         public Task<bool> IsAncestorAsync(string before, string after, CancellationToken ct) => Task.FromResult(ancestor?.Invoke(before, after) ?? false);
-        public Task<HashSet<string>> ChangedPathsAsync(string common, string head, CancellationToken ct) => Task.FromResult(new HashSet<string>());
+        public Task<HashSet<string>> ChangedPathsAsync(string common, string head, CancellationToken ct) =>
+            paths?.Invoke(ct) ?? Task.FromResult(new HashSet<string>());
         public Task<MergeOrderTrial> MergeAsync(string tip, string head, string strategy, CancellationToken ct) => Task.FromResult(merge(tip, head));
     }
 

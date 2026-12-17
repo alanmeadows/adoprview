@@ -464,7 +464,7 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
               runId:p.runId,status:mode==='stale'?'stale':'complete',base:mode==='missing'?null:'a'.repeat(40),
               order:mode==='mixed'?[p.keys[0]]:[],planner:mode==='mixed'?'fallback':'notRun',
               plannerReason:'Copilot proposal timed out.',
-              detail:mode==='mixed'?'Local simulation.':'No clean Git step to validate. Copilot and Go validation skipped.',
+              detail:mode==='mixed'?'Local simulation.':'Copilot and Go validation skipped.',
               rows:p.keys.map((key,i)=>i>=5?{key,status:'blocked',blockedBy:[p.keys[1]]}
                 :mode==='mixed'&&i===0?{key,status:'passed',detail:'Go vet passed.'}
                 :{key,status:'conflict',detail:'Local conflict.',conflictAfterStep:mode==='mixed'?1:0,
