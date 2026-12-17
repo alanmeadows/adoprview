@@ -443,6 +443,80 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
       }
     });
 
+    await t.test('Needs Human merge order keeps local blockers separate from ADO and clears zero-rank evidence', async () => {
+      const envelope = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
+      const first = envelope.data.prs[0];
+      envelope.data.prs = Array.from({length:7}, (_, i) => ({ ...first, key:`${first.repoId}:${i+1}`, id:i+1,
+        sourceBranch:`change-${i+1}`, currentSourceCommit:(i+1).toString().repeat(40), mergeOrderSourceCommit:(i+1).toString().repeat(40),
+        gates:{merge:{state:'na',label:'Waiting for ADO',detail:'Pending preview'}} }));
+      await reset();
+      const badges = () => evaluate(`[...document.querySelectorAll('#rows [data-merge-evidence]')].map(el=>el.textContent)`);
+      const status = () => evaluate(`document.querySelector('#mergeOrderStatus').textContent`);
+      const start = () => clickControl('#mergeOrderToggle');
+      const reply = async (mode = 'zero') => { await evaluate(`window.localReply('${mode}')`); await frame(); };
+      try {
+        await evaluate(`{
+          window.localSettings=S.settings;window.localRpc=window.MockHost.rpc;
+          window.localSnapshot=${JSON.stringify(envelope.data)};
+          window.MockHost.rpc=(method,p)=>{
+            if(method!=='analyzeMergeOrder')return window.localRpc(method,p);
+            return new Promise(resolve=>window.localReply=mode=>resolve({
+              runId:p.runId,status:mode==='stale'?'stale':'complete',base:mode==='missing'?null:'a'.repeat(40),
+              order:mode==='mixed'?[p.keys[0]]:[],planner:mode==='mixed'?'fallback':'notRun',
+              plannerReason:'Copilot proposal timed out.',
+              detail:mode==='mixed'?'Local simulation.':'No clean Git step to validate. Copilot and Go validation skipped.',
+              rows:p.keys.map((key,i)=>i>=5?{key,status:'blocked',blockedBy:[p.keys[1]]}
+                :mode==='mixed'&&i===0?{key,status:'passed',detail:'Go vet passed.'}
+                :{key,status:'conflict',detail:'Local conflict.',conflictAfterStep:mode==='mixed'?1:0,
+                  targetStatus:mode==='mixed'?'merged':'conflict'})
+            }));
+          };
+          onHostMessage({event:'settings',data:{...S.settings,mergeOrderAllowValidation:true,mergeOrderGoTimeoutMinutes:22,
+            fixBackend:'windows-native',hidden:[],ignoreDrafts:false}});
+          onHostMessage({event:'snapshot',data:window.localSnapshot});
+        }`);
+        await clickControl('[data-lane="needsHuman"]');
+        await start();
+        await evaluate(`mergeOrderProgress({runId:MO.run.id,stage:'comparing',goTimeoutMinutes:22})`);
+        assert.match(await status(), /22 min per step/);
+        const held = await elementPoint('#rows .c-pr');
+        await move(held.x, held.y);
+        await reply();
+        assert.deepEqual(await badges(), [], 'Do not replace controls while a row is held');
+        assert.match(await status(), /^No order: 5 local conflicts, 2 blocked dependents\. Resolve local conflicts, then refresh and rerun\..*skipped/);
+        assert.doesNotMatch(await status(), /fallback|verified in this order/);
+        await move(10, 10); await frame();
+        assert.deepEqual(await badges(), [...Array(5).fill('Local conflict vs pinned target'), ...Array(2).fill('Locally blocked by !2')]);
+        assert.equal(await evaluate(`document.querySelectorAll('#rows [data-merge-rank]').length`), 0);
+        assert.equal(await evaluate(`[...document.querySelectorAll('#rows .gate .pill')].filter(el=>el.textContent==='Waiting for ADO').length`), 7);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderReasonList').textContent`), /unranked ancestor PRs: !2/);
+        await clickControl('#mergeOrderClear');
+        assert.deepEqual(await badges(), []);
+        for (const mode of ['missing', 'stale']) {
+          await start(); await reply(mode);
+          assert.deepEqual(await badges(), []);
+          assert.equal(await evaluate(`document.querySelector('#mergeOrderReasons').hidden`), true);
+        }
+        for (const change of ['S.settings.mergeOrderGoTimeoutMinutes++;renderHeader()', 'S.q="Synthetic";renderHeader()',
+          `onHostMessage({event:'snapshot',data:{...window.localSnapshot,prs:window.localSnapshot.prs.map(p=>({...p,currentTargetCommit:null}))}})`]) {
+          await start(); await reply();
+          assert.equal((await badges()).length, 7);
+          await evaluate(change); await frame();
+          assert.deepEqual(await badges(), []);
+          await evaluate(`S.q='';onHostMessage({event:'snapshot',data:window.localSnapshot})`); await frame();
+          assert.deepEqual(await badges(), [], 'Refresh cannot resurrect stale evidence');
+        }
+        await start(); await reply('mixed');
+        assert.match(await status(), /^Partial order: 4 local conflicts, 2 blocked dependents.*Deterministic fallback: Copilot proposal timed out/);
+        assert.equal((await badges()).filter(text=>text==='Local conflict after step 1').length, 4);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderReasonList').textContent`), /Merged cleanly against the pinned target alone/);
+        assert.equal(await evaluate(`document.querySelectorAll('#rows [data-merge-rank]').length`), 1);
+      } finally {
+        await evaluate(`window.MockHost.rpc=window.localRpc;clearMergeOrder();MO.open=false;S.settings=window.localSettings;`);
+        await reset();
+      }
+    });
+
     await t.test('Needs Human merge order labels Git-only fallback and preserves pending, freshness, and cancel guards', async () => {
       const envelope = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
       const [first, second] = envelope.data.prs.map(p => p.key);

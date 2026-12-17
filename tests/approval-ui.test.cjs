@@ -54,6 +54,7 @@ function setup(search = '?mock=1', native = false) {
   };
   hooks.S.settings = { repos: [{}], hidden: [], whitelist: [], autoComplete: { mergeStrategy: 'squash' }, refreshSeconds: 120, mergeCheckMinutes: 10 };
   elements.set('#completedHistoryLimit', { value: '100' });
+  elements.set('#mergeOrderGoTimeoutMinutes', { value: '15' });
   hooks.S.settings.videoSpeech = { voice: 'offline-voice' };
   hooks.S.snap = { prs: [pr], lastRefresh: new Date().toISOString(), approvalProvider: { name: 'Sample approval' } };
   return { hooks, pr, window, elements, dialogs, document, context, element, sent };
@@ -1930,6 +1931,25 @@ test('failed-build log tails with equal build and log ids stay separate per orga
     assert.equal(calls.at(-1)[1].text, `tail for ${p.key}`);
   }
   assert.equal(calls.filter(([m]) => m === 'logTail').length, 3);
+});
+
+test('merge order timeout renders the legacy default and saves only bounded whole minutes', async () => {
+  const { hooks, window, elements } = setup();
+  hooks.renderDrawer();
+  assert.match(elements.get('#drawerBody').innerHTML, /id="mergeOrderGoTimeoutMinutes"[^>]+value="15"/);
+  const limits = [];
+  window.MockHost.rpc = async (method, { settings }) => {
+    assert.equal(method, 'saveSettings');
+    limits.push(settings.mergeOrderGoTimeoutMinutes);
+    return settings;
+  };
+  for (const value of ['', '-2', '0', '1.5', '61', '1', '60']) {
+    elements.get('#mergeOrderGoTimeoutMinutes').value = value;
+    await hooks.onDrawerAction('save', {});
+  }
+  assert.deepEqual(limits, [1, 60]);
+  hooks.renderDrawer();
+  assert.match(elements.get('#drawerBody').innerHTML, /id="mergeOrderGoTimeoutMinutes"[^>]+value="60"/);
 });
 
 test('Completed history setting renders the legacy default, preserves zero and refuses invalid drafts', async () => {

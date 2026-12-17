@@ -95,6 +95,15 @@ public sealed class AppSettings
     public string FixBackend { get; set; } = "windows-native";
     public bool MergeOrderAllowValidation { get; set; }
     public string MergeOrderFallbackStrategy { get; set; } = "squash";
+    internal const int DefaultMergeOrderGoTimeoutMinutes = 15;
+    int _mergeOrderGoTimeoutMinutes = DefaultMergeOrderGoTimeoutMinutes;
+    [JsonNumberHandling(JsonNumberHandling.Strict)]
+    public int MergeOrderGoTimeoutMinutes
+    {
+        get => _mergeOrderGoTimeoutMinutes;
+        set => _mergeOrderGoTimeoutMinutes = value is >= 1 and <= 60 ? value
+            : throw new JsonException("Go validation timeout must be a whole number from 1 to 60 minutes per step.");
+    }
     public string? WslDistro { get; set; }
     public Dictionary<string, string> WslRepoDirectories { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> NativeRepoDirectories { get; set; } = new(StringComparer.OrdinalIgnoreCase);

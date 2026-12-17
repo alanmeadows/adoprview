@@ -118,7 +118,8 @@ select {
 #mergeOrderReasons { position: relative; }
 #mergeOrderReasonList { position: absolute; z-index: 8; margin: 0; padding: 8px 12px 8px 28px; max-block-size: 12em;
   overflow: auto; background: var(--surface); border: 1px solid var(--border2); border-radius: var(--radius); }
-.merge-order-rank { flex: none; padding: 0 5px; border: 1px solid var(--border2); border-radius: 4px; color: var(--text); background: var(--surface2); font-weight: 650; }
+.merge-order-rank, .merge-order-evidence { flex: none; padding: 0 5px; border: 1px solid var(--border2); border-radius: 4px; color: var(--text); background: var(--surface2); font-weight: 650; }
+.merge-order-evidence { max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: var(--warn); background: var(--warn-bg); }
 @keyframes blink { 50% { opacity: .25; } }
 
 /* ------------------------------------------------------------------ table */

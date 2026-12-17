@@ -11,18 +11,22 @@ namespace AdoPrView;
 internal sealed record MergeOrderCandidate(string Id, string Key, string Head, string Common, string Strategy, bool Assumed);
 internal sealed record MergeOrderHint(string First, string Second, int SharedPaths, bool FirstIsAncestor, bool SecondIsAncestor);
 internal sealed record MergeOrderProgress(Guid RunId, string Stage, int Verified, int Total, int Trials, string? Base,
-    string? GitOnlyReason = null, int Simulated = 0);
-internal sealed record MergeOrderRow(string Key, string Status, string Detail, string? Strategy = null, bool Assumed = false);
+    int GoTimeoutMinutes, string? GitOnlyReason = null, int Simulated = 0);
+internal sealed record MergeOrderRow(string Key, string Status, string Detail, string? Strategy = null, bool Assumed = false,
+    int? ConflictAfterStep = null, string[]? BlockedBy = null, string? TargetStatus = null);
 internal sealed record MergeOrderResult(Guid RunId, string Status, string Detail, string Planner, string? Base,
-    string[] Order, MergeOrderRow[] Rows, string? GitOnlyReason = null);
+    string[] Order, MergeOrderRow[] Rows, string? GitOnlyReason = null, string? PlannerReason = null);
+internal sealed record MergeOrderPlan(string Planner, string[] Order, string? GitOnlyReason, string? PlannerReason, bool GoStarted);
+
+internal sealed class MergeOrderToolsException() : InvalidOperationException("Copilot did not confirm an empty tool inventory.");
 
 internal sealed class MergeOrderModel : IAsyncDisposable
 {
     readonly ExplainModel _runtime = new(Path.Combine(SettingsStore.Dir, "MergeOrder", "runtime"));
-    static readonly JsonElement Schema = JsonSerializer.SerializeToElement(new
+    internal static readonly JsonElement Schema = JsonSerializer.SerializeToElement(new
     {
         type = "object", additionalProperties = false, required = new[] { "order" },
-        properties = new { order = new { type = "array", minItems = 1, maxItems = MergeOrderService.MaxCandidates, uniqueItems = true, items = new { type = "string" } } },
+        properties = new { order = new { type = "array", items = new { type = "string" } } },
     });
 
     internal async Task<string> ProposeAsync(string scratch, string[] ids, MergeOrderHint[] hints, CancellationToken ct)
@@ -42,7 +46,7 @@ internal sealed class MergeOrderModel : IAsyncDisposable
         await using var session = await client.CreateSessionAsync(config, ct);
         var metadata = await session.Rpc.Tools.GetCurrentMetadataAsync(ct);
         if (metadata.Tools is null || metadata.Tools.Any())
-            throw new InvalidOperationException("Copilot did not confirm an empty tool inventory.");
+            throw new MergeOrderToolsException();
         var response = await session.SendAndWaitAsync(new MessageOptions
         {
             Prompt = JsonSerializer.Serialize(new { ids, hints }, Bridge.Json), ResponseSchema = Schema,
@@ -88,6 +92,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         if (!AppSettings.ValidMergeOrderStrategy(fallback))
             throw new InvalidOperationException("Choose squash or no-fast-forward in Settings > Analyze merge order.");
         var host = settings.FixHost();
+        var timeoutMinutes = settings.MergeOrderGoTimeoutMinutes;
         var (selection, candidates) = prs.SelectMergeOrder(request);
         lock (_gate)
         {
@@ -96,7 +101,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             _cancel?.Dispose();
             var cancel = _cancel = new();
             _id = request.RunId;
-            _running = Task.Run(() => RunAsync(request, selection, candidates, host, fallback, progress, cancel.Token));
+            _running = Task.Run(() => RunAsync(request, selection, candidates, host, fallback, timeoutMinutes, progress, cancel.Token));
             return _running;
         }
     }
@@ -108,16 +113,15 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
     }
 
     async Task<MergeOrderResult> RunAsync(MergeOrderRequest request, MergeOrderSelection selection, PrView[] prsForRun,
-        (string Backend, string? Distro) host, string fallback, Action<MergeOrderProgress> progress, CancellationToken cancel)
+        (string Backend, string? Distro) host, string fallback, int timeoutMinutes, Action<MergeOrderProgress> progress, CancellationToken cancel)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        deadline.CancelAfter(TimeSpan.FromMinutes(10));
-        using var trialDeadline = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-        trialDeadline.CancelAfter(TimeSpan.FromMinutes(8));
+        deadline.CancelAfter(TimeSpan.FromMinutes(8));
         var ct = deadline.Token;
         var rows = new Dictionary<string, MergeOrderRow>(StringComparer.Ordinal);
         var order = Array.Empty<string>();
         var planner = "notRun";
+        string? plannerReason = null;
         string? gitOnlyReason = null;
         string? @base = null;
         var directory = Path.Combine(SettingsStore.Dir, "MergeOrder", "runs", Guid.NewGuid().ToString("N"));
@@ -125,13 +129,13 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         var scratch = Path.Combine(directory, "model");
         var validatorDirectory = Path.Combine(directory, "validator");
         var git = new MergeOrderGit(gitDirectory);
-        var validator = new MergeOrderLocal(git, validatorDirectory, host);
+        var validator = new MergeOrderLocal(git, validatorDirectory, host, timeoutMinutes: timeoutMinutes);
 
         void Progress(string stage, int verified = 0, int trials = 0, int simulated = 0) =>
-            progress(new(request.RunId, stage, verified, selection.Members.Length, trials, @base, gitOnlyReason, simulated));
+            progress(new(request.RunId, stage, verified, selection.Members.Length, trials, @base, timeoutMinutes, gitOnlyReason, simulated));
         MergeOrderResult Result(string status, string detail) => new(request.RunId, status, detail, planner, @base,
             status == "complete" ? order : [], selection.Members.Select(p => rows.GetValueOrDefault(p.Key) ??
-                new(p.Key, "notChecked", "Not checked in this analysis.")).ToArray(), gitOnlyReason);
+                new(p.Key, "notChecked", "Not checked in this analysis.")).ToArray(), gitOnlyReason, plannerReason);
 
         try
         {
@@ -155,10 +159,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 if (pin.Fork) rows[pr.Key] = new(pr.Key, "unverified", "The PR is from a fork; its source was not fetched.");
             }
             if (@base is null) return Result("unavailable", "No current target revision could be pinned. Refresh Needs Human and retry.");
-            if (adapters.Values.All(p => p.Pin.Fork)) return Result("complete", "No non-fork PRs could be pinned.");
-            Progress("preparing");
-            var ready = await validator.PrepareAsync(ct);
-            gitOnlyReason = ValidationFallback(ready);
+            if (adapters.Values.All(p => p.Pin.Fork)) return Result("unavailable", "No non-fork PRs could be pinned.");
             var remote = await prs.ReadMergeOrderRemoteAsync(adapters.Values.First().Pr, selection.Group, ct);
             Directory.CreateDirectory(gitDirectory);
             Directory.CreateDirectory(scratch);
@@ -166,14 +167,6 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             Progress("fetching");
             if (!await git.FetchAsync(remote.Url, remote.Authorization, @base, ct))
                 return Result("unavailable", "Git could not fetch the exact target commit from the checked Azure DevOps remote.");
-
-            var baseline = ready;
-            if (ready.Status == "passed")
-            {
-                Progress("baseline");
-                baseline = await validator.CheckAsync(@base, ct);
-                gitOnlyReason = ValidationFallback(baseline);
-            }
 
             var candidates = new List<MergeOrderCandidate>();
             foreach (var (key, (_, pin)) in adapters)
@@ -191,19 +184,26 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                     rows[key] = new(key, "unverified", "The captured Azure DevOps strategy is unsupported locally.", strategy, assumed);
                 candidates.Add(new($"p{candidates.Count + 1}", key, revision.SourceCommit, revision.BaseCommit, strategy, assumed));
             }
+            // Setup, planning, each Git trial, each Go tree and final pin verification have independent budgets.
+            deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+            ct.ThrowIfCancellationRequested();
             Progress("planning");
             var outcome = await PlanAndTrialAsync(@base, [.. candidates], rows, git, validator,
                 (ids, hints, token) => _model.ProposeAsync(scratch, ids, hints, token),
-                (verified, simulated, trials) => Progress("trial", verified, trials, simulated), diagnostic, trialDeadline.Token, baseline,
+                (verified, simulated, trials) => Progress("trial", verified, trials, simulated), diagnostic, ct,
                 reason =>
                 {
                     gitOnlyReason = reason;
                     Progress("gitOnly", rows.Values.Count(row => row.Status == "passed"),
                         simulated: rows.Values.Count(row => row.Status is "passed" or "gitOnly"));
-                });
+                }, stage => Progress(stage, rows.Values.Count(row => row.Status == "passed"),
+                    simulated: rows.Values.Count(row => row.Status == "passed")));
             planner = outcome.Planner;
+            plannerReason = outcome.PlannerReason;
             order = outcome.Order;
             gitOnlyReason = outcome.GitOnlyReason;
+            ct.ThrowIfCancellationRequested();
+            deadline.CancelAfter(TimeSpan.FromMinutes(2));
             Progress("verifying", order.Count(key => rows[key].Status == "passed"), simulated: order.Length);
             try { await prs.VerifyMergeOrderDefaultBranchAsync(selection.Group, ct); }
             catch (Exception ex) when (IsPinFailure(ex))
@@ -223,9 +223,9 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             }
             catch (InvalidOperationException) { return Result("stale", "The visible Needs Human group changed. Refresh and rerun."); }
             ct.ThrowIfCancellationRequested();
-            return Result("complete", (gitOnlyReason is null ? "" : "Git-only fallback. Go vet not verified: " + gitOnlyReason + " ") +
-                "Best effort on pinned commits; not a guarantee of Azure DevOps merge behavior or permission. " +
-                "Submodule content is outside Go validation scope; submodule pin changes are left unranked.");
+            return Result("complete", !outcome.GoStarted ? "No clean Git step to validate. Copilot and Go validation skipped."
+                : gitOnlyReason is not null ? "Go vet not verified: " + gitOnlyReason
+                : "Local simulation on pinned commits, not Azure DevOps approval.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -255,23 +255,67 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
     static bool SamePin(PinnedPr a, PinnedPr b) => a.Fork == b.Fork && a.Strategy == b.Strategy &&
         (a.Revision with { Title = "" }) == (b.Revision with { Title = "" });
 
-    static string? ValidationFallback(MergeOrderCheck? check) => check?.Status switch
+    static string? ValidationFallback(MergeOrderCheck check) => check.Status switch
     {
-        null or "passed" => null,
+        "passed" => null,
         "unavailable" or "notChecked" => check.Detail,
         _ => throw new InvalidOperationException("Target baseline: " + check.Detail + " No ranks were assigned."),
     };
 
-    internal static async Task<(string Planner, string[] Order, string? GitOnlyReason)> PlanAndTrialAsync(string @base, MergeOrderCandidate[] candidates,
+    static async Task<MergeOrderTrial> TryMergeAsync(IMergeOrderGit git, string tip, MergeOrderCandidate candidate, CancellationToken ct)
+    {
+        using var merge = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        merge.CancelAfter(TimeSpan.FromSeconds(30));
+        try { return await git.MergeAsync(tip, candidate.Head, candidate.Strategy, merge.Token); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && merge.IsCancellationRequested)
+        { return new(null, "notChecked", "Local Git merge timed out."); }
+    }
+
+    static MergeOrderRow Unranked(MergeOrderCandidate candidate, MergeOrderTrial attempt, int afterStep) =>
+        new(candidate.Key, attempt.Status, attempt.Detail ?? (attempt.Status switch
+        {
+            "conflict" => afterStep == 0 ? "Local Git conflict against the pinned target."
+                : $"Local Git conflict after step {afterStep} in this simulation.",
+            "alreadyIncluded" => "The candidate adds no tree changes at the cumulative prefix tried.",
+            _ => "The local Git merge could not be verified.",
+        }), candidate.Strategy, candidate.Assumed, attempt.Status == "conflict" ? afterStep : null);
+
+    static async Task<(string[]? Proposal, string? Reason)> ProposeAsync(string[] ids, MergeOrderHint[] hints,
+        Func<string[], MergeOrderHint[], CancellationToken, Task<string>> propose, Action<string> diagnostic, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            var order = MergeOrderModel.ParseOrder(await propose(ids, hints, deadline.Token), ids);
+            return (order, order is null ? "Copilot did not return each candidate exactly once." : null);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            diagnostic("Copilot order unavailable: " + ex.GetType().Name);
+            return (null, ex switch
+            {
+                MergeOrderToolsException => ex.Message,
+                TimeoutException or OperationCanceledException => "Copilot proposal timed out.",
+                _ => "Copilot could not provide a proposal.",
+            });
+        }
+    }
+
+    internal static async Task<MergeOrderPlan> PlanAndTrialAsync(string @base, MergeOrderCandidate[] candidates,
         Dictionary<string, MergeOrderRow> rows, IMergeOrderGit git, IMergeOrderValidator validator,
         Func<string[], MergeOrderHint[], CancellationToken, Task<string>> propose, Action<int, int, int> progress,
-        Action<string> diagnostic, CancellationToken ct, MergeOrderCheck? baseline = null, Action<string>? onGitOnly = null)
+        Action<string> diagnostic, CancellationToken ct, Action<string>? onGitOnly = null, Action<string>? onStage = null)
     {
         var order = new List<string>();
         var planner = "notRun";
         var trials = 0;
-        var gitOnlyReason = ValidationFallback(baseline);
-        if (gitOnlyReason is not null) onGitOnly?.Invoke(gitOnlyReason);
+        string? plannerReason = null, gitOnlyReason = null;
+        var goStarted = false;
+        var targetTrials = new Dictionary<string, MergeOrderTrial>(StringComparer.Ordinal);
+        using var planning = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        planning.CancelAfter(TimeSpan.FromMinutes(2));
+        var planToken = planning.Token;
         var goFailed = new HashSet<string>(rows.Values.Where(row => row.Status == "checkFailed").Select(row => row.Key), StringComparer.Ordinal);
         try
         {
@@ -281,16 +325,16 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             var tip = @base;
             foreach (var c in candidates)
             {
-                if (await git.IsAncestorAsync(c.Head, @base, ct))
+                if (await git.IsAncestorAsync(c.Head, @base, planToken))
                     rows[c.Key] = new(c.Key, "alreadyIncluded", "The pinned source is already in the target.", c.Strategy, c.Assumed);
-                paths[c.Id] = await git.ChangedPathsAsync(c.Common, c.Head, ct);
+                paths[c.Id] = await git.ChangedPathsAsync(c.Common, c.Head, planToken);
             }
             for (var i = 0; i < candidates.Length; i++)
             for (var j = i + 1; j < candidates.Length; j++)
             {
                 var (a, b) = (candidates[i], candidates[j]);
-                var aFirst = a.Head != b.Head && await git.IsAncestorAsync(a.Head, b.Head, ct);
-                var bFirst = a.Head != b.Head && !aFirst && await git.IsAncestorAsync(b.Head, a.Head, ct);
+                var aFirst = a.Head != b.Head && await git.IsAncestorAsync(a.Head, b.Head, planToken);
+                var bFirst = a.Head != b.Head && !aFirst && await git.IsAncestorAsync(b.Head, a.Head, planToken);
                 if (aFirst && rows.GetValueOrDefault(a.Key)?.Status != "alreadyIncluded") dependencies[b.Id].Add(a.Id);
                 if (bFirst && rows.GetValueOrDefault(b.Key)?.Status != "alreadyIncluded") dependencies[a.Id].Add(b.Id);
                 var shared = paths[a.Id].Count <= paths[b.Id].Count
@@ -298,27 +342,35 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 hints.Add(new(a.Id, b.Id, shared, aFirst, bFirst));
             }
             var remaining = candidates.Where(c => !rows.ContainsKey(c.Key)).ToList();
-            if (remaining.Count == 0) return (planner, [], gitOnlyReason);
+            if (remaining.Count == 0) return new(planner, [], null, null, false);
+            planning.CancelAfter(Timeout.InfiniteTimeSpan);
+            planToken.ThrowIfCancellationRequested();
+            // Only independent roots can start the order. Reuse these trials until the tip actually advances.
+            onStage?.Invoke("comparing");
+            foreach (var c in remaining.Where(c => dependencies[c.Id].Count == 0))
+            {
+                ct.ThrowIfCancellationRequested();
+                var trial = await TryMergeAsync(git, @base, c, ct);
+                targetTrials[c.Key] = trial;
+                if (trial.Commit is null) rows[c.Key] = Unranked(c, trial, 0);
+            }
             var ids = remaining.Select(c => c.Id).ToArray();
             var idSet = ids.ToHashSet(StringComparer.Ordinal);
             var usableHints = hints.Where(h => idSet.Contains(h.First) && idSet.Contains(h.Second)).ToArray();
             string[]? proposal = null;
-            using (var modelDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            if (targetTrials.Values.Any(t => t.Commit is not null))
             {
-                modelDeadline.CancelAfter(TimeSpan.FromSeconds(30));
-                try { proposal = MergeOrderModel.ParseOrder(await propose(ids, usableHints, modelDeadline.Token), ids); }
-                catch (Exception ex) when (!ct.IsCancellationRequested)
-                {
-                    diagnostic("Copilot order unavailable: " + ex.GetType().Name);
-                }
+                onStage?.Invoke("proposing");
+                (proposal, plannerReason) = await ProposeAsync(ids, usableHints, propose, diagnostic, ct);
+                planner = proposal is null ? "fallback" : "copilot";
             }
-            planner = proposal is null ? "fallback" : "copilot";
             var preference = proposal ?? [.. remaining.OrderBy(c => usableHints.Where(h => h.First == c.Id || h.Second == c.Id)
                 .Sum(h => h.SharedPaths)).Select(c => c.Id)];
             remaining = [.. remaining.OrderBy(c => Array.IndexOf(preference, c.Id))];
             var included = new HashSet<string>(StringComparer.Ordinal);
-            var attemptsOnTip = new HashSet<string>(StringComparer.Ordinal);
-            while (trials < MaxTrials)
+            var attemptsOnTip = remaining.Where(c => rows.ContainsKey(c.Key)).Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
+            var merges = targetTrials.Count;
+            while (merges < MaxTrials)
             {
                 var c = remaining.FirstOrDefault(p => !attemptsOnTip.Contains(p.Id) && dependencies[p.Id].IsSubsetOf(included) &&
                     (gitOnlyReason is null || !goFailed.Contains(p.Key)));
@@ -326,23 +378,34 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 ct.ThrowIfCancellationRequested();
                 attemptsOnTip.Add(c.Id);
                 progress(order.Count(key => rows[key].Status == "passed"), order.Count, ++trials);
-                var attempt = await git.MergeAsync(tip, c.Head, c.Strategy, ct);
+                var attempt = order.Count == 0 ? targetTrials[c.Key] : await TryMergeAsync(git, tip, c, ct);
+                if (order.Count != 0) merges++;
                 if (attempt.Commit is null)
                 {
-                    rows[c.Key] = new(c.Key, attempt.Status, attempt.Detail ?? (attempt.Status switch
-                    {
-                        "conflict" => "Git found a conflict at the cumulative prefix tried.",
-                        "alreadyIncluded" => "The candidate adds no tree changes at the cumulative prefix tried.",
-                        _ => "The local Git merge could not be verified.",
-                    }), c.Strategy, c.Assumed);
+                    rows[c.Key] = Unranked(c, attempt, order.Count);
                     continue;
+                }
+                if (!goStarted)
+                {
+                    goStarted = true;
+                    onStage?.Invoke("preparing");
+                    var ready = await validator.PrepareAsync(ct);
+                    gitOnlyReason = ValidationFallback(ready);
+                    if (gitOnlyReason is null)
+                    {
+                        onStage?.Invoke("baseline");
+                        var baseline = await validator.CheckAsync(@base, ct);
+                        if (ValidationFallback(baseline) is { } reason) gitOnlyReason = "Target baseline: " + reason;
+                    }
+                    if (gitOnlyReason is not null) onGitOnly?.Invoke(gitOnlyReason);
                 }
                 if (gitOnlyReason is null)
                 {
+                    onStage?.Invoke("vet");
                     var check = await validator.CheckAsync(attempt.Commit, ct);
                     if (check.Status is "unavailable" or "notChecked")
                     {
-                        gitOnlyReason = check.Detail;
+                        gitOnlyReason = $"Cumulative step {order.Count + 1}: " + check.Detail;
                         onGitOnly?.Invoke(gitOnlyReason);
                     }
                     else
@@ -367,15 +430,21 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 attemptsOnTip.Clear();
             }
             foreach (var c in remaining.Where(c => !dependencies[c.Id].IsSubsetOf(included)))
-                rows[c.Key] = new(c.Key, "unverified", "A pinned ancestor PR was not verified in the prefix.", c.Strategy, c.Assumed);
+            {
+                var blockedBy = candidates.Where(a => dependencies[c.Id].Contains(a.Id) && !included.Contains(a.Id))
+                    .Select(a => a.Key).ToArray();
+                rows[c.Key] = new(c.Key, "blocked", "Blocked by unranked ancestor PRs.", c.Strategy, c.Assumed, BlockedBy: blockedBy);
+            }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (planToken.IsCancellationRequested && !ct.IsCancellationRequested)
         {
-            // Only the independently reverified prefix can be returned after the soft trial deadline.
+            // No merge can be attempted without a complete ancestry graph.
         }
         foreach (var c in candidates.Where(c => !rows.ContainsKey(c.Key)))
             rows[c.Key] = new(c.Key, "notChecked", "Not checked within the analysis budget.", c.Strategy, c.Assumed);
-        return (planner, [.. order], gitOnlyReason);
+        foreach (var (key, trial) in targetTrials)
+            rows[key] = rows[key] with { TargetStatus = trial.Status };
+        return new(planner, [.. order], gitOnlyReason, plannerReason, goStarted);
     }
 
     public async ValueTask DisposeAsync()

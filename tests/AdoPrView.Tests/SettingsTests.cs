@@ -13,9 +13,10 @@ static class SettingsTests
         await test("merge order settings persist opt-in and validate fallback without resetting older saves", () => InDir(dir =>
         {
             var path = Path.Combine(dir, "settings.json");
+            File.WriteAllText(path, """{"mergeOrderFallbackStrategy":"squash"}""");
             var store = new SettingsStore(path);
-            Check(!store.Current.MergeOrderAllowValidation && store.Current.MergeOrderFallbackStrategy == "squash",
-                "Merge order should default to no consent and squash");
+            Check(!store.Current.MergeOrderAllowValidation && store.Current.MergeOrderFallbackStrategy == "squash" &&
+                store.Current.MergeOrderGoTimeoutMinutes == 15, "Legacy settings did not receive the default Go timeout");
             using var http = new HttpClient();
             var prs = new PrService(new AdoClient(http, _ => Task.FromResult(new AuthenticationHeaderValue("Bearer", "offline"))), store);
             string? reply = null;
@@ -28,12 +29,25 @@ static class SettingsTests
             Save();
             Check(reply!.Contains("Choose squash or no-fast-forward") && !store.Current.MergeOrderAllowValidation, "Invalid strategy partially saved consent");
             form["mergeOrderFallbackStrategy"] = "noFastForward";
+            foreach (var invalid in new[] { "0", "-1", "61", "1.5", "\"10\"", "null" })
+            {
+                form["mergeOrderGoTimeoutMinutes"] = JsonNode.Parse(invalid);
+                Save();
+                Check(!store.Current.MergeOrderAllowValidation && store.Current.MergeOrderGoTimeoutMinutes == 15 &&
+                    !File.ReadAllText(path).Contains("mergeOrderGoTimeoutMinutes"), "Invalid timeout partially saved: " + invalid);
+            }
+            form["mergeOrderGoTimeoutMinutes"] = 1;
             Save();
+            Check(new SettingsStore(path).Current.MergeOrderGoTimeoutMinutes == 1, "Minimum Go timeout did not persist");
+            form["mergeOrderGoTimeoutMinutes"] = 60;
+            Save();
+            form.Remove("mergeOrderGoTimeoutMinutes");
             form.Remove("mergeOrderAllowValidation");
             form.Remove("mergeOrderFallbackStrategy");
             Save();
             var saved = new SettingsStore(path).Current;
-            Check(saved.MergeOrderAllowValidation && saved.MergeOrderFallbackStrategy == "noFastForward", "Older settings save erased the merge order preferences");
+            Check(saved.MergeOrderAllowValidation && saved.MergeOrderFallbackStrategy == "noFastForward" &&
+                saved.MergeOrderGoTimeoutMinutes == 60, "Older settings save erased the merge order preferences");
             form["mergeOrderAllowValidation"] = false;
             Save();
             saved = new SettingsStore(path).Current;

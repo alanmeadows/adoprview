@@ -2225,6 +2225,9 @@ function renderDrawer() {
           <option value="noFastForward" ${st.mergeOrderFallbackStrategy === 'noFastForward' ? 'selected' : ''}>Assume no-fast-forward</option>
         </select></div>
       <label class="check"><input type="checkbox" id="mergeOrderAllowValidation" ${st.mergeOrderAllowValidation ? 'checked' : ''}/> Run Go vet on the configured host</label>
+      <div class="field"><label for="mergeOrderGoTimeoutMinutes">Go validation timeout (minutes per step)</label>
+        <input type="number" id="mergeOrderGoTimeoutMinutes" min="1" max="60" step="1" value="${st.mergeOrderGoTimeoutMinutes ?? 15}" aria-describedby="mergeOrderTimeoutHelp" required /></div>
+      <p class="help" id="mergeOrderTimeoutHelp">1–60 whole minutes. The target baseline and each cumulative tree get separate limits, shared across all modules in that tree.</p>
       <p class="help">Uses installed Go on Windows or the WSL distro selected in Copilot Fix. It checks disposable copies of PR code targeting the repository's default branch. If Go is unavailable or times out, cumulative Git simulations continue with Git only badges, not Go-vetted claims. This is not a security sandbox; enable only for repositories you trust.</p>
     </div>
     <div class="section">
@@ -2381,6 +2384,9 @@ async function onDrawerAction(act, el) {
         const completedHistoryLimit = Number(historyLimitInput);
         if (!historyLimitInput.trim() || !Number.isInteger(completedHistoryLimit) || completedHistoryLimit < 0 || completedHistoryLimit > 2147483647)
           throw new Error('Completed PRs per repository must be a non-negative whole number (0 for unlimited).');
+        const mergeOrderGoTimeoutMinutes = Number($('#mergeOrderGoTimeoutMinutes').value);
+        if (!Number.isInteger(mergeOrderGoTimeoutMinutes) || mergeOrderGoTimeoutMinutes < 1 || mergeOrderGoTimeoutMinutes > 60)
+          throw new Error('Go validation timeout must be a whole number from 1 to 60 minutes per step.');
         const additionalInstructions = $('#additionalTriageInstructions').value;
         const storedAdditionalInstructions = S.settings.additionalTriageInstructions;
         await saveSettings({
@@ -2398,6 +2404,7 @@ async function onDrawerAction(act, el) {
           nativeRepoDirectories: checkoutMappings('native'),
           fixBackend: $('#fixBackend').value,
           mergeOrderAllowValidation: $('#mergeOrderAllowValidation').checked,
+          mergeOrderGoTimeoutMinutes,
           mergeOrderFallbackStrategy: $('#mergeOrderFallbackStrategy').value,
           wslDistro: $('#wslDistro').value,
           wslRepoDirectories: checkoutMappings('wsl'),

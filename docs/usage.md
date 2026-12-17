@@ -199,9 +199,12 @@ requirement and no warnings or waits are invented.
 ## Merge-order analysis
 
 1. In **Settings > Analyze merge order**, enable **Run Go vet on the configured
-   host** and save. Choose squash (the default) or no-fast-forward for PRs
-   that have no strategy set in Azure DevOps. Forks and unsupported strategies
-   are not verified.
+   host** and save. Set **Go validation timeout** to 1–60 whole minutes (default
+   15). The target baseline and each cumulative tree get a fresh limit, shared
+   across export and all modules in that tree. The limit applies on Windows
+   and WSL, not to the entire analysis. Choose squash (the default) or
+   no-fast-forward for PRs that have no strategy set in Azure DevOps. Forks
+   and unsupported strategies are not verified.
 2. Select **Needs Human**, then click **Analyze merge order**. If multiple
    repositories have eligible PRs, use the dashboard repository filter and
    click again. The app uses Azure DevOps' configured default branch, not a
@@ -212,7 +215,16 @@ requirement and no warnings or waits are invented.
    default branch isn't known, refresh or check it in Azure DevOps. Narrow the
    filters if more than 12 PRs are eligible.
 
-The app checks the target by itself, then checks `go vet ./...` in every
+The app first tries independent PRs against the pinned target in local Git.
+If none can start an order, it skips Copilot and Go. A **Local conflict**
+badge distinguishes a conflict against the target from one after a particular
+step in the simulated order. **Locally blocked** names the unranked ancestor
+PRs that must come first. These findings do not change the lane or the Azure
+DevOps merge preview: **Waiting for ADO** can still be correct. Resolve the
+conflicts or update the affected branches, refresh, then rerun the analysis.
+
+Before ranking a clean merge, the app checks the target by itself, then
+checks `go vet ./...` in every
 tracked Go module in each simulated cumulative merge. Modules are checked
 independently (`GOWORK=off`), except modules under `vendor` or `testdata`.
 Go-passed steps move to the top with **Merge order #N** badges. If Go preparation,
@@ -226,15 +238,17 @@ builds, passes Go vet, or meets Azure DevOps policies.
 A real Go failure on the target baseline still stops analysis. A PR already
 rejected by Go remains unranked after fallback; conflicts, changed submodule
 pins and unverified Git merges never earn ranks. **Step details** explains
-unranked rows. **Clear** restores the default order. A refresh
-with unchanged inputs keeps the order. The app removes ranks if eligible PRs,
+unranked rows. **Clear** removes the local evidence and restores the default
+order. A refresh with unchanged inputs keeps the results. The app removes
+badges and ranks when filters or analysis settings change, or if eligible PRs,
 their revisions or strategies, or the default branch change or can no longer
 be verified. If that happens, refresh **Needs Human** and select **Analyze
 merge order** again before merging the next PR.
 
 Copilot sees only opaque candidate IDs, shared-path counts, and ancestry
-relationships. A deterministic fallback is labeled when Copilot can't
-provide a usable proposal. The app never merges a PR or changes its policy
+relationships. A deterministic fallback is labeled with the reason when
+Copilot can't provide a usable proposal. This changes the order of attempts,
+not which Git and Go checks run. The app never merges a PR or changes its policy
 state. The result is best-effort evidence for the pinned commits, not a
 guarantee of the optimal order or of Azure DevOps' merge engine or policies.
 
