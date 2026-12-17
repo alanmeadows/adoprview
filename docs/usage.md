@@ -219,8 +219,9 @@ The app first tries independent PRs against the pinned target in local Git.
 If none can start an order, it skips Copilot and Go. A **Local conflict**
 badge distinguishes a conflict against the target from one after a particular
 step in the simulated order. **Locally blocked** names the unranked ancestor
-PRs that must come first. These findings do not change the lane or the Azure
-DevOps merge preview: **Waiting for ADO** can still be correct. Resolve the
+PRs that must come first. These on-demand findings do not change the lane or the Azure
+DevOps merge preview. The [dashboard's automatic check](#automatic-merge-re-checks)
+can independently move a conflicting PR to **Blocked**. Resolve the
 conflicts or update the affected branches, refresh, then rerun the analysis.
 
 Before ranking a clean merge, the app checks the target by itself, then
@@ -382,15 +383,36 @@ your browser.
 ## Automatic merge re-checks
 
 The app compares the commits ADO evaluated with the current source and target
-branch heads. A matching preview can be **Clean** or **Conflicts**; only a
-matching conflict is a merge blocker. Otherwise one current status explains
-recovery: **Retry scheduled**, **Waiting for ADO** after acceptance, **Queued**
-only when ADO actually reports queued, or **Check error** with the failure.
-Unmonitored/unverifiable previews can be **Unverified**. An older preview never
-proves that the current commits merge.
+branch heads. A matching **Clean** or **Conflicts** preview takes precedence.
+When ADO reports success or conflicts for older or missing revisions, the
+dashboard automatically checks your and watched authors' active, monitored
+same-repository PRs if both branch heads are known. Hidden PRs and ignored
+drafts are excluded. Each source is checked independently against its actual
+target, not necessarily `main`. Open the Merge pill to see the branches and
+commit IDs.
 
-The dashboard publishes before making automatic re-check requests. Each normal
-refresh can process up to four eligible PRs, taking never-attempted/longest-waiting
+**Checking Git** runs in the background. **Local conflict** moves a PR to
+**Blocked**. **Local clean** means Git found no conflicts, not that ADO
+approved the PR or that policies passed. Neither result authorizes a write.
+Every refresh still reads ADO. While checking or with a local answer for
+those exact commits, the app skips automatic ADO restart requests. An updated
+head gets a new check; an unknown head cannot reuse an old answer.
+
+This needs Git for Windows 2.38+ on PATH and Git read access through the
+dashboard's ADO sign-in. The first fetch may download substantial history.
+The app batches pins in a private temporary bare repository per repo, reuses
+it for incremental fetches during the session and removes it on normal exit.
+It runs `git merge-tree` without a checkout, build, Go, Copilot or the
+Analyze merge order setting. **Git error** is not a clean result. Open the
+pill for details; Git retries after the configured merge interval and ADO
+re-checks remain available.
+
+For ADO recovery, **Retry scheduled** indicates an automatic attempt,
+**Waiting for ADO** an accepted request, **Queued** an actual queued status,
+and **Check error** a failed check. Unverifiable previews can be **Unverified**.
+
+The dashboard publishes before making automatic ADO re-check requests. Each normal
+refresh can request up to four eligible PRs, taking never-attempted/longest-waiting
 rows first and prioritizing older conflicts on ties, so failed requests cannot
 starve other PRs.
 Automatic requests are limited to your and watched authors' active, monitored
@@ -411,7 +433,7 @@ ADO accepted that request; only an ADO read can show **Queued** or a changed
 evaluation. Both parts repeat: every accepted request gets an immediate result
 readback, and every normal refresh keeps fetching the PR's result and current
 branch heads between requests, including while queued. If the result stays
-unverified, another request waits the configured merge interval (10 minutes by
+unverified without a local answer or check in progress, another request waits the configured merge interval (10 minutes by
 default). After two attempts on the same source/target pair, recovery continues
 every three merge intervals (30 minutes by default), rather than stopping.
 Failed writes/preflights initially wait at least one refresh interval; repeated

@@ -150,22 +150,51 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
         var version = await RunAsync(["--version"], ct);
         var match = Regex.Match(version.Text, @"git version (\d+\.\d+)");
         if (!match.Success || !Version.TryParse(match.Groups[1].Value, out var parsed) || parsed < new Version(2, 38))
-            throw new InvalidOperationException("Merge-order analysis requires Git for Windows 2.38 or later.");
+            throw new InvalidOperationException("Local merge checks require Git for Windows 2.38 or later.");
         if ((await RunAsync(["init", "--bare", "--template=", "--object-format=sha1"], ct)).ExitCode != 0)
             throw new IOException("Could not create the isolated bare Git repository.");
     }
 
-    internal async Task<bool> FetchAsync(string url, string authorization, string sha, CancellationToken ct)
+    ProcessStartInfo FetchCommand(string url, string authorization, string[] pins, bool retain)
     {
-        if (!ObjectId.IsMatch(sha) || !Uri.TryCreate(url, UriKind.Absolute, out var remote) ||
+        if (pins.Length == 0 || pins.Any(sha => !ObjectId.IsMatch(sha)) || !Uri.TryCreate(url, UriKind.Absolute, out var remote) ||
             remote.Scheme != "https" || remote.Host != "dev.azure.com" || !remote.IsDefaultPort || remote.UserInfo.Length != 0)
             throw new InvalidDataException("Git fetch requires a checked Azure DevOps HTTPS remote and a pinned SHA.");
-        var fetch = await MergeOrderProcess.RunAsync(Command(
-            ["fetch", "--no-tags", "--no-auto-maintenance", "--no-recurse-submodules", "--", url, sha], authorization), ct);
+        // Keep a bounded set of negotiation tips in the bare cache. FETCH_HEAD alone isn't advertised as a have.
+        var specs = retain ? pins.Select((sha, i) => $"+{sha}:refs/adoprview/pin-{i}").ToArray() : pins;
+        return Command(["fetch", "--no-tags", "--no-auto-maintenance", "--no-recurse-submodules", "--", url, .. specs], authorization);
+    }
+
+    internal async Task<bool> FetchAsync(string url, string authorization, string sha, CancellationToken ct)
+    {
+        var fetch = await MergeOrderProcess.RunAsync(FetchCommand(url, authorization, [sha], false), ct);
         if (fetch.ExitCode != 0) return false;
         var verified = await RunAsync(["rev-parse", "--verify", "FETCH_HEAD^{commit}"], ct);
         return verified.ExitCode == 0 && verified.Text == sha;
     }
+
+    internal async Task FetchPinsAsync(string url, string authorization, string[] pins,
+        Func<ProcessStartInfo, CancellationToken, Task<MergeOrderCommand>> fetch, CancellationToken ct)
+    {
+        var result = await fetch(FetchCommand(url, authorization, pins, true), ct);
+        if (result.ExitCode != 0)
+            throw new IOException("Git could not fetch the pinned commits. Check repository access and refresh.");
+        var verified = await RunAsync(["rev-parse", .. pins.Select((_, i) => $"refs/adoprview/pin-{i}^{{commit}}")], ct);
+        if (verified.ExitCode != 0 || verified.Overflow || !verified.Text.Split('\n', StringSplitOptions.TrimEntries).SequenceEqual(pins))
+            throw new IOException("Git could not verify the fetched commits.");
+    }
+
+    internal async Task<bool> HasConflictsAsync(string target, string source, CancellationToken ct)
+    {
+        if (!ObjectId.IsMatch(target) || !ObjectId.IsMatch(source)) throw new InvalidDataException("Expected pinned Git commits.");
+        var result = await MergeTreeAsync(target, source, ct);
+        if (result.ExitCode == 1 && ObjectId.IsMatch(result.Text.Split('\n', 2)[0].TrimEnd('\r'))) return true;
+        if (result.ExitCode == 0 && !result.Overflow && ObjectId.IsMatch(result.Text)) return false;
+        throw new IOException("Git could not verify the merge of these commits.");
+    }
+
+    Task<MergeOrderCommand> MergeTreeAsync(string tip, string head, CancellationToken ct) =>
+        RunAsync(["merge-tree", "--write-tree", "--no-messages", tip, head], ct);
 
     public async Task<bool> IsAncestorAsync(string before, string after, CancellationToken ct) =>
         (await RunAsync(["merge-base", "--is-ancestor", before, after], ct)).ExitCode switch
@@ -187,7 +216,7 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
     {
         if (strategy == "noFastForward" && await IsAncestorAsync(head, tip, ct))
             return new(null, "alreadyIncluded");
-        var result = await RunAsync(["merge-tree", "--write-tree", "--no-messages", tip, head], ct);
+        var result = await MergeTreeAsync(tip, head, ct);
         if (result.ExitCode == 1) return new(null, "conflict");
         if (result.ExitCode != 0 || result.Overflow || !ObjectId.IsMatch(result.Text))
             return new(null, "unverified");

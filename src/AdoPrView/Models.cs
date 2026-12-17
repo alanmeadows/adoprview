@@ -60,6 +60,7 @@ public sealed class PrView
     internal string? LastMergeSourceCommit { get; set; }
     internal string? LastMergeTargetCommit { get; set; }
     internal string? MergeEvaluationId { get; set; }
+    internal Gate? LocalMerge { get; set; }
     public string? CurrentSourceCommit { get; internal set; }
     public string? CurrentTargetCommit { get; set; }
     public long? CurrentTargetRead { get; internal set; }

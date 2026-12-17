@@ -165,7 +165,7 @@ real launch.
 | Threads | `GET …/pullrequests/{id}/threads` (system threads ignored) |
 | Review bot state | `GET …/pullrequests/{id}/iterations` + comments by the configured `reviewBot.authorId` containing `Iteration #N` |
 | Failed-gate log tail | `GET build/builds/{id}/timeline` → failed Task `log.id`; `GET build/builds/{id}/logs` (lineCount); `GET …/logs/{logId}?startLine=&endLine=` |
-| Merge re-check | Shared exact source/target ref reads; stale previews or an explicit forced sweep issue fresh PR GET + `PATCH pullrequests/{id} {mergeOptions}` (ADO "Restart merge") + immediate GET; normal refreshes keep fetching results between spaced requests. Never restart `queued`/`notSet` or automatically restart current conflicts |
+| Merge re-check | Shared exact source/target ref reads. Stale same-repo previews use background Git for monitored mine/watched PRs. ADO recovery and forced sweeps use fresh PR GET + `PATCH pullrequests/{id} {mergeOptions}` (ADO "Restart merge") + immediate GET. Never restart `queued`/`notSet` or automatically restart current conflicts |
 | Auto-complete | `PATCH pullrequests/{id} {autoCompleteSetBy:{id:me}, completionOptions:{mergeStrategy:squash, deleteSourceBranch:true, transitionWorkItems:true}}` |
 | Ordinary reviewer approval | Fresh identity/PR/latest iteration/source and target ref GETs; one nonretrying `PUT …/pullrequests/{id}/reviewers/{authenticatedUserId} {id:authenticatedUserId, vote:10}`; reviewer GET plus fresh PR/iteration/ref read-back |
 | Cancel auto-complete | `PATCH … {autoCompleteSetBy:{id:"00000000-…"}}` |
@@ -278,6 +278,18 @@ identity. Only a preview matching both current source and target commits proves
 Clean or Conflicts. Missing preview commits are recoverable when both current heads
 are verified; missing/failed ref reads are explicit errors, never clean evidence.
 Ref reads recover on the next poll without waiting for the merge interval.
+
+For monitored mine/watched same-repository PRs with both exact heads but a
+nonmatching `succeeded` or `conflicts` preview, one background worker checks
+up to 16 distinct pairs per batch. It verifies the ADO remote, fetches unique
+SHAs into bounded negotiation refs in a session-owned bare repo, and runs
+`merge-tree --write-tree` independently against each target. No checkout,
+commit, validation or model is involved. The worker takes the refresh gate only
+to publish matching results against the latest rows. **Local conflict** blocks;
+**Local clean** is advisory. A current ADO result always wins. Pending and
+cached local answers suppress automatic restarts, not GETs or explicit actions.
+Local errors back off for one merge cadence and leave ADO recovery available.
+Shutdown cancels the worker before removing the session's Git cache.
 
 Automatic restarts cover only active, monitored mine/watched PRs, excluding hidden
 and ignored drafts. Source/target movement makes only affected previews eligible;
