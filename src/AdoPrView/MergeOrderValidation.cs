@@ -11,6 +11,7 @@ internal sealed record MergeOrderCheck(string Status, string Detail);
 
 internal interface IMergeOrderValidator
 {
+    Task<MergeOrderCheck> PrepareAsync(CancellationToken ct);
     Task<MergeOrderCheck> CheckAsync(string commit, CancellationToken ct);
 }
 
@@ -18,7 +19,7 @@ internal sealed class MergeOrderCleanupException(string path, Exception? inner =
     $"Could not confirm merge-order validator cleanup. No ranks were assigned; temporary files were retained at {path}.", inner);
 
 internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Backend, string? Distro) host,
-    string? nativeSearchPath = null) : IMergeOrderValidator
+    string? nativeSearchPath = null, int timeoutMinutes = AppSettings.DefaultMergeOrderGoTimeoutMinutes) : IMergeOrderValidator
 {
     readonly MergeOrderGo _go = new(host, nativeSearchPath);
     bool _cgoEnabled;
@@ -28,8 +29,14 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
         @"module lookup disabled|GOPROXY=off|reading file:|requires go >=|requires go[0-9]|go: download go|go.sum entry|no such tool|C compiler .* not found|executable file not found|no space left on device|signal: killed|resource temporarily unavailable|failed to create new OS thread|permission denied",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly Regex GoVersion = new(@"^go version go(\d+\.\d+)", RegexOptions.CultureInvariant);
+    static readonly Regex InvalidWindowsDirectory = new(
+        @"(?:^|: )fork/exec [A-Z]:\\.+\.exe: The directory name is invalid\.$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex MissingCachedDependency = new(
+        @"reading file:[^\r\n]*(?:The system cannot find the file specified\.|no such file or directory)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    internal async Task<MergeOrderCheck> PrepareAsync(CancellationToken ct)
+    public async Task<MergeOrderCheck> PrepareAsync(CancellationToken ct)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(TimeSpan.FromSeconds(20));
@@ -60,8 +67,12 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
     public async Task<MergeOrderCheck> CheckAsync(string commit, CancellationToken ct)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(TimeSpan.FromSeconds(75));
+        var budget = TimeSpan.FromMinutes(timeoutMinutes);
+        var elapsed = Stopwatch.StartNew();
+        limit.CancelAfter(budget);
         var token = limit.Token;
+        var stage = "exporting the pinned tree (module count not yet known)";
+        int RemainingSeconds() => Math.Max(1, (int)Math.Ceiling((budget - elapsed.Elapsed).TotalSeconds));
         var trial = Path.Combine(work, Guid.NewGuid().ToString("N"));
         var source = Path.Combine(trial, "src");
         try
@@ -73,37 +84,46 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
             if (modules.Length > 64 || modules.Sum(m => m.Length + 3) > 12_000)
                 return Unavailable("The tracked Go module inventory exceeds the validator limit.");
             var dirs = modules.Select(module => ("src/" + module[..^"go.mod".Length]).TrimEnd('/')).ToArray();
-            foreach (var dir in dirs)
+            string Module(int i) => $"module {i + 1} of {dirs.Length}" +
+                (Regex.IsMatch(modules[i], @"^[a-zA-Z0-9_./-]{1,120}$") ? $" ({modules[i]})" : "");
+            for (var i = 0; i < dirs.Length; i++)
             {
-                var metadata = await _go.RunAsync(trial, ["-C", dir, "mod", "edit", "-json"], token);
+                stage = "reading metadata for " + Module(i);
+                var dir = dirs[i];
+                var metadata = await _go.RunAsync(trial, ["-C", dir, "mod", "edit", "-json"], token, RemainingSeconds());
+                if (metadata.ExitCode != 0) return Failure(metadata, stage);
                 if (metadata.Overflow) return Unavailable("Go module metadata exceeded the validation limit.");
-                if (metadata.ExitCode != 0) return Failure(metadata);
                 CheckReplacements(metadata.Output, source, Path.GetFullPath(dir, trial));
             }
             var result = new MergeOrderCheck("passed", $"Go vet passed in all {modules.Length} tracked Go module(s)." +
                 (tree.ExcludedSubmodules == 0 ? "" : $" Excluded {tree.ExcludedSubmodules} unrelated submodule(s); their content was not fetched or validated."));
-            foreach (var dir in dirs)
+            for (var i = 0; i < dirs.Length; i++)
             {
+                var dir = dirs[i];
                 if (!_cgoEnabled)
                 {
                     // Discover files Go would include with cgo, without compiling anything or altering the vet environment.
-                    var cgo = await _go.ListCgoPackagesAsync(trial, dir, token);
-                    if (cgo.ExitCode != 0 || cgo.Overflow) return Failure(cgo);
+                    stage = "checking cgo for " + Module(i);
+                    var cgo = await _go.ListCgoPackagesAsync(trial, dir, token, RemainingSeconds());
+                    if (cgo.ExitCode != 0 || cgo.Overflow) return Failure(cgo, stage);
                     if (cgo.Text.Length != 0)
                         return Unavailable($"Installed Go has cgo disabled on {_go.Label}, but packages need cgo. Install the C compiler expected by Go on that host's PATH.");
                 }
-                var vet = await _go.RunAsync(trial, ["-C", dir, "vet", "./..."], token);
+                stage = "vetting " + Module(i);
+                var vet = await _go.RunAsync(trial, ["-C", dir, "vet", "./..."], token, RemainingSeconds());
                 if (vet.ExitCode == 0 && !vet.Overflow) continue;
-                return Failure(vet);
+                return Failure(vet, stage);
             }
+            token.ThrowIfCancellationRequested();
             return result;
         }
         catch (MergeOrderCleanupException) { CleanupUnconfirmed = true; throw; }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        { return new("notChecked", "The Go validation step exceeded its time limit."); }
+        { return TimedOut(stage); }
         catch (Exception ex) when (ex is IOException or InvalidDataException or Win32Exception or DecoderFallbackException or JsonException or UnauthorizedAccessException)
         {
             ct.ThrowIfCancellationRequested();
+            if (token.IsCancellationRequested) return TimedOut(stage);
             return Unavailable(ex is InvalidDataException ? ex.Message : $"Could not read the pinned tree or run installed Go on {_go.Label}.");
         }
         finally
@@ -114,6 +134,38 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
                 catch (MergeOrderCleanupException) { CleanupUnconfirmed = true; throw; }
             }
         }
+    }
+
+    MergeOrderCheck TimedOut(string stage) => new("notChecked",
+        $"Go validation timed out after {timeoutMinutes} min on {_go.Label} while {stage}. " +
+        (timeoutMinutes < 60 ? "Increase the per-step timeout in Settings > Analyze merge order and retry."
+            : "Check the selected host's performance before retrying at the maximum timeout."));
+
+    internal MergeOrderCheck Failure(MergeOrderCommand command, string stage)
+    {
+        if (command.ExitCode == MergeOrderGo.TimedOut) return TimedOut(stage);
+        MergeOrderCheck Rejected() => new("checkFailed", $"Go failed while {stage} on {_go.Label}. Reproduce with go vet ./... in that module.");
+        var invalidDirectory = false;
+        var missingDependency = false;
+        var prerequisite = false;
+        // Go can report independent package failures in either order. A host error excuses only its own line.
+        foreach (var line in command.Error.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (line.StartsWith("# ", StringComparison.Ordinal) || line.StartsWith("go: downloading ", StringComparison.Ordinal) ||
+                line.StartsWith("go get ", StringComparison.Ordinal) || line.StartsWith("go mod download ", StringComparison.Ordinal))
+                continue;
+            if (host.Backend == "windows-native" && InvalidWindowsDirectory.IsMatch(line)) invalidDirectory = true;
+            else if (MissingCachedDependency.IsMatch(line)) missingDependency = true;
+            else if (PrerequisiteFailure.IsMatch(line)) prerequisite = true;
+            else if (command.ExitCode == 1) return Rejected();
+        }
+        if (invalidDirectory)
+            return Unavailable($"Windows could not launch a Go tool while {stage}: invalid directory. Check temporary path lengths or select a configured WSL host.");
+        if (missingDependency)
+            return Unavailable($"A dependency was missing from the offline Go cache on {_go.Label} while {stage}. Populate that host's Go download cache and retry.");
+        if (command.Overflow || command.ExitCode != 1 || prerequisite)
+            return Unavailable($"Go could not finish {stage} on {_go.Label}. Check the installed toolchain, C compiler prerequisites, and cached dependencies.");
+        return Rejected();
     }
 
     static void InitScratch(string path)
@@ -142,14 +194,6 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
         }
     }
 
-    MergeOrderCheck Failure(MergeOrderCommand result)
-    {
-        if (result.ExitCode == MergeOrderGo.TimedOut) return new("notChecked", "The Go validation step exceeded its time limit.");
-        if (result.Overflow || result.ExitCode != 1 || PrerequisiteFailure.IsMatch(result.Error))
-            return Unavailable($"Go could not complete offline validation on {_go.Label}. Check the installed toolchain, C compiler prerequisites, and cached dependencies.");
-        return new("checkFailed", "Go rejected at least one tracked module at the cumulative prefix tried.");
-    }
-
     static MergeOrderCheck Unavailable(string detail) => new("unavailable", detail);
 }
 
@@ -174,16 +218,16 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
         WindowsPath(searchPath).Select(directory => Path.Combine(directory, "go.exe")).FirstOrDefault(File.Exists) is { } go
             ? Path.GetFullPath(go) : null;
 
-    internal Task<MergeOrderCommand> ListCgoPackagesAsync(string directory, string module, CancellationToken ct) =>
+    internal Task<MergeOrderCommand> ListCgoPackagesAsync(string directory, string module, CancellationToken ct, int watchdogSeconds) =>
         RunAsync(directory, ["-C", module, "list", "-deps", "-test",
-            "-f", "{{if and (not .Standard) .CgoFiles}}cgo{{end}}", "./..."], ct, probeCgo: true);
+            "-f", "{{if and (not .Standard) .CgoFiles}}cgo{{end}}", "./..."], ct, watchdogSeconds, probeCgo: true);
 
-    internal Task<MergeOrderCommand> RunAsync(string directory, string[] args, CancellationToken ct, bool probeCgo = false)
+    internal Task<MergeOrderCommand> RunAsync(string directory, string[] args, CancellationToken ct, int watchdogSeconds = 20, bool probeCgo = false)
     {
         if (host is ("wsl", { Length: > 0 } distro))
         {
             var receipt = Guid.NewGuid().ToString("N");
-            return RunWslAsync(WslCommand(distro, directory, receipt, args, probeCgo), directory, receipt, ct);
+            return RunWslAsync(WslCommand(distro, directory, receipt, args, watchdogSeconds, probeCgo), directory, receipt, ct);
         }
         if (host.Backend != "windows-native")
             return Task.FromResult(new MergeOrderCommand(125, [], "", false));
@@ -237,12 +281,13 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
         return info;
     }
 
-    internal static ProcessStartInfo WslCommand(string distro, string directory, string receipt, string[] args, bool probeCgo = false)
+    internal static ProcessStartInfo WslCommand(string distro, string directory, string receipt, string[] args, int watchdogSeconds, bool probeCgo = false)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(watchdogSeconds, 1);
         var info = CleanCommand(WslCopilotRunTransport.WslExecutable, Environment.SystemDirectory);
         foreach (var arg in new[] { "--distribution", distro, "--cd", directory, "--exec",
             "/bin/sh", "-c", WslSupervisor.Replace("\r\n", "\n"), "adoprview-merge-order", receipt, probeCgo ? "probe" : "vet",
-            WslNamespace.Replace("\r\n", "\n") }.Concat(args))
+            WslNamespace.Replace("\r\n", "\n"), watchdogSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture) }.Concat(args))
             info.ArgumentList.Add(arg);
         return info;
     }
@@ -289,8 +334,8 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
 
     // unshare waits for PID 1; when PID 1 exits the kernel kills/reaps the whole namespace, including new process groups.
     const string WslSupervisor = """
-        root=$PWD receipt=$PWD/$1 mode=$2 namespace=$3
-        shift 3
+        root=$PWD receipt=$PWD/$1 mode=$2 namespace=$3 seconds=$4
+        shift 4
         cd / || exit 125
         (set -C; : > "$receipt.started") || exit 125
         finish() { (set -C; : > "$receipt.done") || exit 125; exit "$1"; }
@@ -318,7 +363,7 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
             PATH="$path" HOME="$root/home" TMPDIR="$root/tmp" GOCACHE="$root/build-cache" GOMODCACHE="$root/module-cache" \
             GOPATH="$root/home/go" GOPROXY="$proxy" GOENV=off GOTOOLCHAIN=local GOWORK=off GOFLAGS= GOSUMDB=off GONOPROXY=none \
             GOVCS='*:off' GOAUTH=off GOTELEMETRY=off GOMAXPROCS=2 \
-            /bin/sh -c "$namespace" adoprview-go "$root" "$@"
+            /bin/sh -c "$namespace" adoprview-go "$root" "$seconds" "$@"
         status=$?
         case "$status" in
             0|124) finish "$status";;
@@ -331,11 +376,12 @@ internal sealed class MergeOrderGo((string Backend, string? Distro) host, string
     const string WslNamespace = """
         [ "$$" -eq 1 ] || exit 125
         cd "$1" || exit 125
-        shift
+        seconds=$2
+        shift 2
         trap 'exit 124' USR1 HUP INT TERM
         exec 3<&0
         # A closed Windows-side stdin and an independent Linux deadline both stop PID 1.
-        (/usr/bin/timeout --foreground 75 /bin/sh -c 'IFS= read -r ignored'; kill -USR1 1) <&3 &
+        (/usr/bin/timeout --foreground "$seconds" /bin/sh -c 'IFS= read -r ignored'; kill -USR1 1) <&3 &
         /usr/bin/env "$@" </dev/null 3<&- &
         wait "$!"
         case "$?" in 0) exit 0;; 1) exit 10;; *) exit 125;; esac
