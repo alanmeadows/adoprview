@@ -404,15 +404,25 @@ internal static class MergeOrderTests
         {
             var validator = new MergeOrderLocal(new("unused"), "unused", ("windows-native", null));
             MergeOrderCheck Classify(string error) => validator.Failure(new(1, [], error, false), "vetting module 1 of 4");
-            var launch = Classify(@"example.invalid/probe: C:\Fixture Go\pkg\tool\windows_amd64\vet.exe: fork/exec C:\Fixture Go\pkg\tool\windows_amd64\vet.exe: The directory name is invalid.");
+            const string launcher = @"example.invalid/probe: C:\Fixture Go\pkg\tool\windows_amd64\vet.exe: fork/exec C:\Fixture Go\pkg\tool\windows_amd64\vet.exe: The directory name is invalid.";
+            var launch = Classify(launcher);
             Check(launch.Status == "unavailable" && launch.Detail.Contains("Windows") && launch.Detail.Contains("module 1 of 4") &&
                 !launch.Detail.Contains("Fixture Go"), "Windows launch failure was mistaken for a Go rejection or leaked a path");
-            var cache = Classify("go: reading file:///fixture/mod.zip: The system cannot find the file specified.");
+            const string cacheMiss = "imports.go:5:2: example.invalid/dep@v1.0.0: reading file:///fixture/mod.zip: The system cannot find the file specified.";
+            var cache = Classify("go: downloading example.invalid/dep v1.0.0\r\n" + cacheMiss);
             Check(cache.Status == "unavailable" && cache.Detail.Contains("offline Go cache") && !cache.Detail.Contains("fixture"),
                 "Missing offline dependencies must allow Git-only fallback");
             Check(Classify("fixture.go:3:1: The directory name is invalid.").Status == "checkFailed" &&
                 Classify("fork/exec C:\\fixture.exe: another failure\nfixture.go:3:1: The directory name is invalid.").Status == "checkFailed",
                 "A source diagnostic incorrectly enabled Git-only fallback");
+            foreach (var prerequisite in new[] { launcher, cacheMiss, "imports.go:5:2: module lookup disabled by GOPROXY=off" })
+            foreach (var rejection in new[] { "bad.go:3:9: undefined: missing", "vet: bad.go:4:3: unreachable code", "import cycle not allowed" })
+            foreach (var mixed in new[] { $"{prerequisite}\r\n# example.invalid/bad\r\n{rejection}", $"{rejection}\n{prerequisite}" })
+            {
+                var result = Classify(mixed);
+                Check(result.Status == "checkFailed" && !result.Detail.Contains("bad.go") && !result.Detail.Contains("example.invalid"),
+                    "A prerequisite masked an independent Go rejection or leaked its diagnostic");
+            }
             return Task.CompletedTask;
         });
         await test("merge order selects only the configured Go host and reports missing native tools", async () =>

@@ -30,8 +30,8 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly Regex GoVersion = new(@"^go version go(\d+\.\d+)", RegexOptions.CultureInvariant);
     static readonly Regex InvalidWindowsDirectory = new(
-        @"(?:^|: )fork/exec [A-Z]:\\[^\r\n]+\.exe: The directory name is invalid\.\r?$",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Multiline);
+        @"(?:^|: )fork/exec [A-Z]:\\.+\.exe: The directory name is invalid\.$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly Regex MissingCachedDependency = new(
         @"reading file:[^\r\n]*(?:The system cannot find the file specified\.|no such file or directory)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -144,13 +144,28 @@ internal sealed class MergeOrderLocal(MergeOrderGit git, string work, (string Ba
     internal MergeOrderCheck Failure(MergeOrderCommand command, string stage)
     {
         if (command.ExitCode == MergeOrderGo.TimedOut) return TimedOut(stage);
-        if (host.Backend == "windows-native" && InvalidWindowsDirectory.IsMatch(command.Error))
+        MergeOrderCheck Rejected() => new("checkFailed", $"Go failed while {stage} on {_go.Label}. Reproduce with go vet ./... in that module.");
+        var invalidDirectory = false;
+        var missingDependency = false;
+        var prerequisite = false;
+        // Go can report independent package failures in either order. A host error excuses only its own line.
+        foreach (var line in command.Error.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (line.StartsWith("# ", StringComparison.Ordinal) || line.StartsWith("go: downloading ", StringComparison.Ordinal) ||
+                line.StartsWith("go get ", StringComparison.Ordinal) || line.StartsWith("go mod download ", StringComparison.Ordinal))
+                continue;
+            if (host.Backend == "windows-native" && InvalidWindowsDirectory.IsMatch(line)) invalidDirectory = true;
+            else if (MissingCachedDependency.IsMatch(line)) missingDependency = true;
+            else if (PrerequisiteFailure.IsMatch(line)) prerequisite = true;
+            else if (command.ExitCode == 1) return Rejected();
+        }
+        if (invalidDirectory)
             return Unavailable($"Windows could not launch a Go tool while {stage}: invalid directory. Check temporary path lengths or select a configured WSL host.");
-        if (MissingCachedDependency.IsMatch(command.Error))
+        if (missingDependency)
             return Unavailable($"A dependency was missing from the offline Go cache on {_go.Label} while {stage}. Populate that host's Go download cache and retry.");
-        if (command.Overflow || command.ExitCode != 1 || PrerequisiteFailure.IsMatch(command.Error))
+        if (command.Overflow || command.ExitCode != 1 || prerequisite)
             return Unavailable($"Go could not finish {stage} on {_go.Label}. Check the installed toolchain, C compiler prerequisites, and cached dependencies.");
-        return new("checkFailed", $"Go failed while {stage} on {_go.Label}. Reproduce with go vet ./... in that module.");
+        return Rejected();
     }
 
     static void InitScratch(string path)
