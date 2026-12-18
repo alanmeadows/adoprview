@@ -214,9 +214,13 @@ Edge reads it directly without building .NET.
 Stacked-source browser regressions also refresh a non-default-target PR to observe
 a ranked PR's source branch. They cover completed and in-flight analysis, cached
 and older reads, matching heads, unrelated identities, and fork-name collisions.
+Lane-switch tests hold synthetic replies through navigation and cancellation.
+The cumulative Git test substitutes a local fixture for HTTPS and checks that
+Git advertises the pinned target on the next fetch. Analysis retains these
+refs only in its disposable repository, separate from dashboard merge checks.
 
 ```powershell
-$env:ADOPRVIEW_TEST_FILTER = 'merge order bridge snapshot'
+$env:ADOPRVIEW_TEST_FILTER = 'merge order bridge snapshot|merge order simulates cumulative Git'
 dotnet run --project tests\AdoPrView.Tests -c Release
 Remove-Item Env:\ADOPRVIEW_TEST_FILTER
 $env:ROW_TEST_FILTER = 'Needs Human merge order'

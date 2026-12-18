@@ -1,7 +1,7 @@
 'use strict';
 
 const mergeOrderRanks = new Map();
-const MO = { open: false, run: null, settling: false, result: null, message: '', ranksApplied: false };
+const MO = { open: false, run: null, settling: false, result: null, outcome: '', message: '', ranksApplied: false };
 const MERGE_ORDER_LIMIT = 12;
 
 function mergeOrderLaneRows(snapshot = S.pendingSnapshot || S.snap) {
@@ -33,7 +33,8 @@ function mergeOrderScope(snapshot = S.pendingSnapshot || S.snap) {
 
 function mergeOrderFilter() {
   const s = S.settings;
-  return JSON.stringify([S.lane, S.scope, S.q, S.repo, s?.mergeOrderAllowValidation, s?.mergeOrderFallbackStrategy,
+  // The analysis always uses Needs Human membership, independently of the lane being viewed.
+  return JSON.stringify([S.scope, S.q, S.repo, s?.mergeOrderAllowValidation, s?.mergeOrderFallbackStrategy,
     s?.mergeOrderGoTimeoutMinutes, s?.fixBackend, s?.fixBackend === 'wsl' ? s.wslDistro : null]);
 }
 function mergeOrderMember(p) {
@@ -116,10 +117,8 @@ function mergeOrderFreshness(snapshot, run) {
 }
 
 function invalidateMergeOrder(issue) {
-  const focus = document.activeElement === $('#mergeOrderStop') || document.activeElement === $('#mergeOrderClear');
-  if (S.lane !== 'needsHuman') MO.open = false;
-  clearMergeOrder(`${issue.reason} Refresh Needs Human (R), then select Analyze merge order again.`);
-  if (focus && MO.open) $('#mergeOrderToggle').focus();
+  clearMergeOrder(`${issue.reason} Refresh Needs Human (R), then select Analyze merge order again.`, 'Stale');
+  if (S.lane !== 'needsHuman') return;
   S.rowsPending = true;
   requestAnimationFrame(flushRowUpdates);
 }
@@ -132,7 +131,7 @@ function mergeOrderObserve(snapshot) {
   if (issue && (!issue.unavailable || MO.result?.status === 'complete')) invalidateMergeOrder(issue);
 }
 
-function clearMergeOrder(reason = '') {
+function clearMergeOrder(reason = '', outcome = '') {
   const old = MO.run;
   const hadRanks = mergeOrderRanks.size > 0;
   MO.run = null;
@@ -143,6 +142,7 @@ function clearMergeOrder(reason = '') {
   document.querySelectorAll('#rows [data-merge-rank], #rows [data-merge-evidence]').forEach(el => el.remove());
   $('#mergeOrderReasons').open = false;
   $('#mergeOrderReasonList').textContent = '';
+  MO.outcome = outcome;
   MO.message = reason;
   if (old?.running) {
     MO.settling = true;
@@ -151,7 +151,7 @@ function clearMergeOrder(reason = '') {
     });
   }
   renderMergeOrder();
-  if (hadRanks) renderStatus();
+  if (hadRanks && S.lane === 'needsHuman') renderStatus();
 }
 
 function mergeOrderSorted(rows) {
@@ -184,7 +184,7 @@ function mergeOrderRankLabel(key, rank) {
 }
 
 function mergeOrderTableStatus() {
-  if (!mergeOrderRanks.size) return 'Row order stays fixed until Refresh (R)';
+  if (S.lane !== 'needsHuman' || !mergeOrderRanks.size) return 'Row order stays fixed until Refresh (R)';
   if (MO.result?.gitOnlyReason)
     return MO.ranksApplied ? 'Git-only fallback order first; Go vet not verified for Git-only steps'
       : 'Git-only fallback order; Go vet not verified; waiting to update the table';
@@ -193,7 +193,7 @@ function mergeOrderTableStatus() {
 }
 
 function mergeOrderRowsRendered(shown) {
-  if (MO.ranksApplied || !mergeOrderRanks.size ||
+  if (S.lane !== 'needsHuman' || MO.ranksApplied || !mergeOrderRanks.size ||
     shown.filter(p => mergeOrderRanks.has(p.key)).length !== mergeOrderRanks.size) return;
   MO.ranksApplied = true;
   renderMergeOrder();
@@ -202,29 +202,43 @@ function mergeOrderRowsRendered(shown) {
 
 function renderMergeOrder() {
   const toggle = $('#mergeOrderToggle'), panel = $('#mergeOrderPanel');
+  const busy = !!MO.run?.running;
   toggle.hidden = S.lane !== 'needsHuman';
+  toggle.disabled = toggle.hidden || busy || MO.settling;
+  if (toggle.hidden) MO.ranksApplied = false;
   panel.hidden = toggle.hidden || !MO.open;
   toggle.setAttribute('aria-expanded', String(!panel.hidden));
   if (panel.hidden) return;
-  const busy = !!MO.run?.running;
+  const stop = $('#mergeOrderStop'), close = $('#mergeOrderClear'), heading = $('#mergeOrderHeading');
+  const focused = document.activeElement;
+  stop.hidden = !busy;
+  close.hidden = busy;
+  close.disabled = MO.settling;
   const scope = mergeOrderScope();
   const { rows, selected } = scope;
-  $('#mergeOrderStop').hidden = !busy;
-  $('#mergeOrderClear').disabled = busy || !MO.run;
   const target = selected?.target?.slice('refs/heads/'.length);
   $('#mergeOrderScope').textContent = selected
-    ? `${rows.length} Needs Human · ${selected.prs.length} eligible for ${selected.label}${target ? ` → ${target}` : ''} · ` +
-      `${selected.nonDefault} target a non-default branch · ${selected.skipped} skipped (draft or missing verification) · ${rows.length - selected.total} in other repositories`
+    ? [`${rows.length} Needs Human`, `${selected.prs.length} eligible for ${selected.label}${target ? ` → ${target}` : ''}`,
+      selected.nonDefault && `${selected.nonDefault} target a non-default branch`,
+      selected.skipped && `${selected.skipped} skipped (draft or missing verification)`,
+      rows.length > selected.total && `${rows.length - selected.total} in other repositories`].filter(Boolean).join(' · ')
     : `${rows.length} Needs Human across ${scope.groups.size} repositories · ${scope.eligible.length} repositories with eligible PRs`;
-  const status = $('#mergeOrderStatus');
+  const status = $('#mergeOrderMessage');
   const receipt = !mergeOrderRanks.size ? '' : MO.result?.gitOnlyReason
     ? (MO.ranksApplied ? 'Showing Git-only fallback order. ' : 'Git-only fallback, waiting to update the table. ')
     : (MO.ranksApplied ? 'Showing verified merge order. ' : 'Verified, waiting to update the table. ');
   const partial = MO.result?.status === 'complete' && MO.result.order.length < MO.run.members.size;
-  const message = (partial ? `${MO.message} ${receipt}`.trim() : receipt + MO.message) || mergeOrderBlocker(scope);
+  const blocker = !MO.run && !MO.message && mergeOrderBlocker(scope);
+  $('#mergeOrderState').textContent = MO.settling ? 'Cleaning up…' : busy ? 'In progress' : MO.outcome || (blocker ? 'Not started' : 'Ready');
+  const message = (partial ? `${MO.message} ${receipt}`.trim() : receipt + MO.message) || blocker || 'Select Analyze merge order to start.';
   if (status.textContent !== message) status.textContent = message;
+  const context = MO.settling ? 'Waiting for analysis and cleanup to finish before another run.'
+    : busy ? MO.run.context || '' : '';
+  if ($('#mergeOrderContext').textContent !== context) $('#mergeOrderContext').textContent = context;
   const reasons = $('#mergeOrderReasons');
   reasons.hidden = MO.result?.status !== 'complete' || !MO.result.rows?.length;
+  if (!busy && (focused === stop || focused === heading || (reasons.hidden && reasons.contains(focused))))
+    (MO.settling ? heading : close).focus({ preventScroll: true });
   if (!reasons.hidden && reasons.dataset.run !== MO.result.runId) {
     reasons.dataset.run = MO.result.runId;
     const members = new Map((selected?.prs || []).map(p => [p.key, p.id]));
@@ -256,7 +270,8 @@ function mergeOrderProgress(p) {
   if (!MO.run?.running || MO.run.id !== p.runId || !MO.open) return;
   MO.message = ({
     pinning: 'Pinning target and PR revisions…', preparing: 'Checking installed Go on the configured host…',
-    fetching: 'Reading the pinned target into a disposable Git repository…',
+    fetchingTarget: 'Fetching the pinned target into a disposable Git repository…',
+    fetchingSource: `Fetching pinned source ${p.sourceIndex} of ${p.sourceCount} · PR !${p.prId}…`,
     baseline: 'Checking the target baseline with Go vet…', planning: 'Planning candidate order…',
     comparing: 'Checking independent PRs against the pinned target…', proposing: 'Requesting a Copilot proposal…',
     vet: `Running Go vet on cumulative step ${p.simulated + 1} of ${p.total}…`,
@@ -268,9 +283,11 @@ function mergeOrderProgress(p) {
       ? `Rechecking pinned PR and target revisions · ${p.simulated} cumulative steps simulated…`
       : `Rechecking pinned PR and target revisions · ${p.verified} initially verified…`,
   })[p.stage] || 'Analysis in progress…';
-  if (p.gitOnlyReason) MO.message += ` Go vet not verified: ${p.gitOnlyReason}`;
-  else if (p.goTimeoutMinutes && p.stage !== 'verifying') MO.message += ` Go limit: ${p.goTimeoutMinutes} min per step.`;
-  if (p.base) MO.message += ` Base ${p.base.slice(0, 12)}.`;
+  const context = [];
+  if (p.gitOnlyReason) context.push(`Go vet not verified: ${p.gitOnlyReason}`);
+  else if (p.goTimeoutMinutes && p.stage !== 'verifying') context.push(`Go limit: ${p.goTimeoutMinutes} min per step`);
+  if (p.base) context.push(`Base ${p.base.slice(0, 12)}`);
+  MO.run.context = context.join(' · ');
   renderMergeOrder();
 }
 
@@ -304,14 +321,15 @@ function mergeOrderSummary(result, total) {
 }
 
 async function startMergeOrder() {
+  if (S.lane !== 'needsHuman' || MO.run?.running || MO.settling) return;
   MO.open = true;
   const snapshot = S.pendingSnapshot || S.snap;
   const scope = mergeOrderScope(snapshot);
-  if (MO.run?.running || MO.settling) return;
-  const blocker = mergeOrderBlocker(scope);
-  if (blocker) { MO.message = ''; renderMergeOrder(); return; }
-  const group = scope.selected;
+  const ranked = mergeOrderRanks.size > 0;
   clearMergeOrder();
+  if (ranked) renderRows(true);
+  if (mergeOrderBlocker(scope)) { $('#mergeOrderClear').focus(); return; }
+  const group = scope.selected;
   const members = new Map(group.prs.map(p => [p.key, mergeOrderMember(p)]));
   const run = { id: crypto.randomUUID(), filter: mergeOrderFilter(), repo: group.repo, target: group.target,
     identity: members.values().next().value, base: [...members.values()].find(member => member.base)?.base,
@@ -325,7 +343,6 @@ async function startMergeOrder() {
   MO.message = 'Starting merge-order analysis…';
   renderMergeOrder();
   $('#mergeOrderStop').focus();
-  renderRows(true);
   try {
     const result = await rpc('analyzeMergeOrder', {
       runId: run.id, lane: S.lane, scope: S.scope, query: S.q, repo: S.repo, keys: group.prs.map(p => p.key),
@@ -345,18 +362,22 @@ async function startMergeOrder() {
       return;
     }
     MO.result = result;
+    MO.outcome = ({ complete: 'Complete', stale: 'Stale', cancelled: 'Cancelled' })[result.status] || 'Unavailable';
     if (result.status === 'complete')
       result.order.forEach((k, i) => mergeOrderRanks.set(k, i + 1));
     MO.message = result.status === 'complete' ? mergeOrderSummary(result, group.prs.length) : result.detail;
-    renderRows(true);
+    if (S.lane === 'needsHuman') renderRows(true);
   } catch (e) {
-    if (MO.run === run) MO.message = e.message || String(e);
+    if (MO.run === run) {
+      MO.outcome = 'Failed';
+      MO.message = e.message || String(e);
+    } else if (MO.settling) {
+      MO.message += ` ${e.message || String(e)}`;
+    }
   } finally {
-    const restoreFocus = document.activeElement === $('#mergeOrderStop');
     run.running = false;
     MO.settling = false;
     renderMergeOrder();
-    if (restoreFocus && MO.open && S.lane === 'needsHuman') (MO.run ? $('#mergeOrderClear') : $('#mergeOrderToggle')).focus();
   }
 }
 
@@ -364,13 +385,14 @@ function wireMergeOrder() {
   const toggle = $('#mergeOrderToggle');
   toggle.addEventListener('click', () => void startMergeOrder());
   $('#mergeOrderStop').addEventListener('click', () => {
-    clearMergeOrder('Cancelled. No ranks applied.');
-    renderRows(true);
-    toggle.focus();
+    if (S.lane === 'needsHuman' && MO.run?.running) clearMergeOrder('No ranks applied.', 'Cancelled');
   });
   $('#mergeOrderClear').addEventListener('click', () => {
-    clearMergeOrder('Merge order cleared.');
-    renderRows(true);
+    if (S.lane !== 'needsHuman' || MO.run?.running || MO.settling) return;
+    MO.open = false;
+    const ranked = mergeOrderRanks.size > 0;
+    clearMergeOrder();
+    if (ranked) renderRows(true);
     toggle.focus();
   });
 }

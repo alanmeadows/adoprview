@@ -215,6 +215,17 @@ requirement and no warnings or waits are invented.
    default branch isn't known, refresh or check it in Azure DevOps. Narrow the
    filters if more than 12 PRs are eligible.
 
+The **Merge order** card shows when Git is fetching the pinned target, then
+which PR source it is fetching and how many there are. Each fetch can reuse
+history already downloaded for this run. You can switch lanes without
+stopping the analysis. Return to **Needs Human** to see progress, the result
+and **Step details**, or the reason the result went stale. Only **Needs Human**
+shows ranks and changes row order.
+
+Choose **Cancel** to stop a run. **Analyze merge order** stays disabled until
+the run and its cleanup finish. Select it again to start a fresh analysis,
+or choose **Close** to dismiss the card and restore the default order.
+
 The app first tries independent PRs against the pinned target in local Git.
 If none can start an order, it skips Copilot and Go. A **Local conflict**
 badge distinguishes a conflict against the target from one after a particular
@@ -239,11 +250,11 @@ builds, passes Go vet, or meets Azure DevOps policies.
 A real Go failure on the target baseline still stops analysis. A PR already
 rejected by Go remains unranked after fallback; conflicts, changed submodule
 pins and unverified Git merges never earn ranks. **Step details** explains
-unranked rows. **Clear** removes the local evidence and restores the default
-order. A refresh with unchanged inputs keeps the results. The app removes
-badges and ranks when filters or analysis settings change, or if eligible PRs,
-their revisions or strategies, or the default branch change or can no longer
-be verified. If that happens, refresh **Needs Human** and select **Analyze
+unranked rows. A refresh with unchanged inputs keeps the results. Changing
+the search, repository, scope or analysis settings removes badges and ranks.
+The app also removes them if eligible PRs, their revisions or strategies,
+or the default branch change or can no longer be verified. If that happens,
+refresh **Needs Human** and select **Analyze
 merge order** again before merging the next PR.
 
 Copilot sees only opaque candidate IDs, shared-path counts, and ancestry

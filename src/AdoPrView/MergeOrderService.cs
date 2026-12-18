@@ -11,7 +11,7 @@ namespace AdoPrView;
 internal sealed record MergeOrderCandidate(string Id, string Key, string Head, string Common, string Strategy, bool Assumed);
 internal sealed record MergeOrderHint(string First, string Second, int SharedPaths, bool FirstIsAncestor, bool SecondIsAncestor);
 internal sealed record MergeOrderProgress(Guid RunId, string Stage, int Verified, int Total, int Trials, string? Base,
-    int GoTimeoutMinutes, string? GitOnlyReason = null, int Simulated = 0);
+    int GoTimeoutMinutes, string? GitOnlyReason = null, int Simulated = 0, int SourceIndex = 0, int SourceCount = 0, int? PrId = null);
 internal sealed record MergeOrderRow(string Key, string Status, string Detail, string? Strategy = null, bool Assumed = false,
     int? ConflictAfterStep = null, string[]? BlockedBy = null, string? TargetStatus = null);
 internal sealed record MergeOrderResult(Guid RunId, string Status, string Detail, string Planner, string? Base,
@@ -164,18 +164,23 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             Directory.CreateDirectory(gitDirectory);
             Directory.CreateDirectory(scratch);
             await git.InitAsync(ct);
-            Progress("fetching");
-            if (!await git.FetchAsync(remote.Url, remote.Authorization, @base, ct))
+            Progress("fetchingTarget");
+            if (!await git.FetchAsync(remote.Url, remote.Authorization, @base, 0, ct))
                 return Result("unavailable", "Git could not fetch the exact target commit from the checked Azure DevOps remote.");
 
             var candidates = new List<MergeOrderCandidate>();
-            foreach (var (key, (_, pin)) in adapters)
+            var sourceCount = adapters.Values.Count(p => !p.Pin.Fork);
+            var sourceIndex = 0;
+            foreach (var (key, (pr, pin)) in adapters)
             {
                 if (pin.Fork) continue;
                 var revision = pin.Revision;
                 var assumed = pin.Strategy.Length == 0;
                 var strategy = assumed ? fallback : pin.Strategy;
-                if (!await git.FetchAsync(remote.Url, remote.Authorization, revision.SourceCommit, ct))
+                sourceIndex++;
+                progress(new(request.RunId, "fetchingSource", 0, selection.Members.Length, 0, @base, timeoutMinutes,
+                    SourceIndex: sourceIndex, SourceCount: sourceCount, PrId: pr.Id));
+                if (!await git.FetchAsync(remote.Url, remote.Authorization, revision.SourceCommit, sourceIndex, ct))
                 {
                     rows[key] = new(key, "unverified", "Git could not fetch the exact pinned source commit.", strategy, assumed);
                     continue;

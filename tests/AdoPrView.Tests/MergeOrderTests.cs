@@ -938,13 +938,27 @@ internal static class MergeOrderTests
             var refs = await Fixture("show-ref");
 
             await git.InitAsync(ct);
-            var objects = Path.Combine(fixture, ".git", "objects");
-            foreach (var file in Directory.EnumerateFiles(objects, "*", SearchOption.AllDirectories))
+            const string remote = "https://dev.azure.com/offline/project/_git/fixture";
+            async Task<MergeOrderCommand> LocalFetch(ProcessStartInfo info, CancellationToken token)
             {
-                var dest = Path.Combine(isolated, "objects", Path.GetRelativePath(objects, file));
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.Copy(file, dest);
+                var url = info.ArgumentList.IndexOf("--") + 1;
+                Check(info.ArgumentList[url] == remote && info.Environment["GIT_ALLOW_PROTOCOL"] == "https", "Unexpected transport");
+                info.ArgumentList[url] = fixture;
+                info.Environment["GIT_ALLOW_PROTOCOL"] = "file";
+                info.Environment["GIT_CONFIG_COUNT"] = "0";
+                info.Environment["GIT_TRACE_PACKET"] = "1";
+                var result = await MergeOrderProcess.RunAsync(info, token);
+                if (info.ArgumentList.Last().StartsWith("+" + first, StringComparison.Ordinal))
+                    Check(result.Error.Contains("have " + baseline), "Source fetch did not advertise the pinned target");
+                return result;
             }
+            string[] pins = [baseline, first, new string('f', 40), stacked, conflicting, independent, sameTreeTarget, cgoCommit];
+            for (var i = 0; i < pins.Length; i++)
+                Check(await git.FetchAsync(remote, "offline", pins[i], i, ct, LocalFetch) == (i != 2),
+                    $"Unexpected fetch result for pin {i}");
+            var tips = await Isolated("for-each-ref", "--format=%(objectname)", "refs/adoprview");
+            Check(tips.Split('\n', StringSplitOptions.TrimEntries).ToHashSet().SetEquals(pins.Where((_, i) => i != 2)),
+                "A failed or later fetch displaced earlier negotiation tips");
             var squash = await git.MergeAsync(baseline, first, "squash", ct);
             Check(squash.Commit is not null, "First merge failed: " + squash.Status);
             var squashParents = (await git.RunAsync(["rev-list", "-1", "--parents", squash.Commit!], ct)).Text.Split(' ');

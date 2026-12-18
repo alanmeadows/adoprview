@@ -454,16 +454,125 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
         await clickControl('#mergeOrderToggle');
         assert.deepEqual(await evaluate('window.contractRequests.map(p=>p.keys)'), [[first, second]]);
         assert.deepEqual(await mergeRows(), [[second, 'Merge order #1'], [first, 'Merge order #2']]);
+        await clickControl('[data-lane="needsHuman"]');
+        assert.deepEqual(await mergeRows(), unranked);
+        assert.equal(await evaluate('MO.ranksApplied'), false);
+        assert.doesNotMatch(await evaluate(`document.querySelector('#statusline').textContent`), /merge order/i);
 
         const stale = structuredClone(envelope);
         stale.data.revision++;
         stale.data.prs[0].currentSourceCommit = null;
         await evaluate(`onHostMessage(${JSON.stringify(stale)})`);
         await frame();
+        await clickControl('[data-lane="needsHuman"]');
         assert.deepEqual(await mergeRows(), unranked);
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderPanel').hidden`), false);
         assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /could not verify one or more PR or target revisions/);
+        await clickControl('#mergeOrderClear');
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderPanel').hidden`), true);
       } finally {
         await evaluate(`window.MockHost.rpc=window.contractRpc;clearMergeOrder();MO.open=false;S.settings=window.contractSettings;`);
+        await reset();
+      }
+    });
+
+    await t.test('Needs Human merge order follows one run across lanes and contains details and cleanup', async () => {
+      const { data } = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
+      const [first, second] = data.prs.map(p => p.key);
+      const human = () => clickControl('[data-lane="needsHuman"]');
+      const start = () => clickControl('#mergeOrderToggle');
+      const status = () => evaluate(`document.querySelector('#mergeOrderStatus').textContent`);
+      const viewport = (width, height) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      await reset();
+      try {
+        await evaluate(`{
+          window.cardSettings=S.settings;window.cardRpc=window.MockHost.rpc;
+          window.cardRequests=[];window.cardStops=[];
+          window.MockHost.rpc=(method,p)=>{
+            if(method==='cancelMergeOrder'){window.cardStops.push(p.runId);return Promise.resolve({cancelled:true});}
+            if(method!=='analyzeMergeOrder')return window.cardRpc(method,p);
+            window.cardRequests.push(p);
+            return new Promise(resolve=>window.cardFinish=()=>resolve({runId:p.runId,status:'complete',base:'a'.repeat(40),
+              order:[...p.keys].reverse(),rows:p.keys.map(key=>({key,status:'passed',detail:'Synthetic validation '+ 'x'.repeat(350)}))}));
+          };
+          window.cardProgress=stage=>onHostMessage({event:'mergeOrderProgress',data:{runId:window.cardRequests.at(-1).runId,
+            stage,sourceIndex:2,sourceCount:2,prId:2,base:'a'.repeat(40)}});
+          onHostMessage({event:'settings',data:{...S.settings,mergeOrderAllowValidation:false,hidden:[],ignoreDrafts:false}});
+          onHostMessage({event:'snapshot',data:${JSON.stringify(data)}});
+        }`);
+        await human(); await start();
+        assert.equal(await evaluate('document.activeElement.textContent'), 'Close');
+        await keyboard('Enter', 13);
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderPanel').hidden`), true);
+        await evaluate('S.settings.mergeOrderAllowValidation=true');
+        await start();
+        assert.equal(await evaluate('document.activeElement.id'), 'mergeOrderStop');
+        await evaluate(`window.cardProgress('fetchingTarget')`);
+        assert.match(await status(), /Fetching the pinned target/);
+        await clickControl('[data-lane="blocked"]');
+        assert.equal(await evaluate(`['#mergeOrderPanel','#mergeOrderToggle'].every(s=>document.querySelector(s).hidden)`), true);
+        await evaluate(`window.cardProgress('fetchingSource')`);
+        await human();
+        assert.match(await status(), /Fetching pinned source 2 of 2 .* PR !2/);
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderToggle').disabled`), true);
+        await start();
+        assert.deepEqual(await evaluate('[window.cardRequests.length,window.cardStops.length]'), [1,0]);
+
+        await human(); // The unfiltered table contains every candidate but must not apply the order.
+        await evaluate(`window.cardRow=document.querySelector('#rows .c-pr');window.cardFinish()`);
+        await frame();
+        assert.equal(await evaluate(`window.cardRow===document.querySelector('#rows .c-pr')`), true);
+        assert.deepEqual(await mergeRows(), [[first,''],[second,'']]);
+        await evaluate('render()');
+        assert.equal(await evaluate('MO.ranksApplied'), false);
+        assert.doesNotMatch(await evaluate(`document.querySelector('#statusline').textContent`), /merge order/i);
+        await human();
+        const ranked = [[second,'Merge order #1'],[first,'Merge order #2']];
+        assert.deepEqual(await mergeRows(), ranked);
+        assert.match(await status(), /Showing verified merge order/);
+        await clickControl('#mergeOrderReasons summary');
+        await clickControl('[data-lane="blocked"]'); await human();
+        assert.deepEqual(await mergeRows(), ranked);
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderReasons').open`), true);
+        for (const [width,height] of [[1600,1000],[960,600]]) {
+          await viewport(width,height); await frame();
+          assert.equal(await evaluate(`(()=>{
+            const panel=document.querySelector('#mergeOrderPanel'), body=panel.querySelector('.body');
+            const main=document.querySelector('main'), last=panel.querySelector('li:last-child');
+            body.scrollTop=body.scrollHeight;
+            const end=last.getBoundingClientRect(), card=panel.getBoundingClientRect();
+            return body.scrollWidth<=body.clientWidth && end.bottom<=card.bottom && end.top>=card.top &&
+              card.bottom<=main.getBoundingClientRect().top && main.clientHeight>120 &&
+              last.contains(document.elementFromPoint(end.left+5,end.bottom-5));
+          })()`), true, `Details must scroll inside the card without covering rows at ${width}x${height}`);
+        }
+        await clickControl('#mergeOrderClear');
+        assert.deepEqual(await mergeRows(), [[first,''],[second,'']]);
+        await start(); await keyboard('Enter',13);
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderToggle').disabled`), true);
+        assert.equal(await evaluate('document.activeElement.id'), 'mergeOrderHeading');
+        assert.match(await status(), /cleanup/);
+        await evaluate(`document.querySelector('#mergeOrderToggle').click();window.cardProgress('fetchingSource')`);
+        assert.match(await status(), /cleanup/);
+        assert.deepEqual(await evaluate('[window.cardRequests.length,window.cardStops.length]'), [2,1]);
+        await evaluate('window.cardFinish()');
+        await frame();
+        assert.equal(await evaluate('document.activeElement.id'), 'mergeOrderClear');
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderState').textContent`), 'Cancelled');
+        assert.deepEqual(await mergeRows(), [[first,''],[second,'']]);
+        await keyboard('Enter',13);
+        assert.equal(await evaluate('document.activeElement.id'), 'mergeOrderToggle');
+        await start();
+        await clickControl('[data-lane="blocked"]');
+        await evaluate(`setSnapshot({...S.snap,prs:S.snap.prs.map(p=>p.id===1?{...p,currentSourceCommit:'e'.repeat(40)}:p)});
+          window.cardFinish()`);
+        await frame(); await human();
+        assert.deepEqual(await evaluate('window.cardStops'), await evaluate('window.cardRequests.slice(1).map(p=>p.runId)'));
+        assert.match(await status(), /source commit for !1 changed/);
+        assert.deepEqual(await mergeRows(), [[first,''],[second,'']]);
+      } finally {
+        await viewport(1600,1000);
+        await evaluate(`window.MockHost.rpc=window.cardRpc;clearMergeOrder();MO.open=false;S.settings=window.cardSettings;`);
         await reset();
       }
     });
