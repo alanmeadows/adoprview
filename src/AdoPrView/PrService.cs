@@ -744,6 +744,9 @@ public sealed partial class PrService
             v.Lane = Lane.Waiting;
             return;
         }
+        var waitAuthor = v.Reviewers.Where(r => r.Vote == -5).ToList();
+        foreach (var r in waitAuthor) v.Blockers.Add($"Waiting for author: {r.Name}");
+
         var merge = MergeGate(v);
         if (merge.State == "fail")
             v.Blockers.Add(v.MergeStatus switch
@@ -811,9 +814,7 @@ public sealed partial class PrService
 
         // Reviews
         var rejected = v.Reviewers.Where(r => r.Vote == -10).ToList();
-        var waitAuthor = v.Reviewers.Where(r => r.Vote == -5).ToList();
         foreach (var r in rejected) v.Blockers.Add($"Rejected by {r.Name}");
-        foreach (var r in waitAuthor) v.Blockers.Add($"{r.Name}: waiting for author");
         var reviewPolicies = blocking.Where(p => p.Kind == "review").ToList();
         var reviewPending = reviewPolicies.Where(p => p.Status is not ("approved" or "notApplicable")).ToList();
         var reviewBroken = reviewPending.Where(p => p.Status == "broken" ||
@@ -827,8 +828,9 @@ public sealed partial class PrService
             v.HumanActions.Add("reviews");
         var reviewDetail = string.Join(", ", reviewNeeded.Select(p => string.IsNullOrEmpty(p.StatusDescription) ? p.Name : p.StatusDescription).Concat(requiredNoVote.Select(r => r.Name)));
         var approvals = v.Reviewers.Count(r => r.Vote >= 5 && !r.IsContainer);
-        v.Gates["reviews"] = rejected.Count > 0 ? new("fail", "Rejected", string.Join(", ", rejected.Select(r => r.Name)))
-            : waitAuthor.Count > 0 ? new("fail", "Wait author", string.Join(", ", waitAuthor.Select(r => r.Name)))
+        v.Gates["reviews"] = waitAuthor.Count > 0 ? new("fail", "Waiting for author",
+                string.Join(", ", waitAuthor.Select(r => r.Name).Concat(rejected.Select(r => $"Rejected by {r.Name}"))))
+            : rejected.Count > 0 ? new("fail", "Rejected", string.Join(", ", rejected.Select(r => r.Name)))
             : reviewBroken.Count > 0 ? new("fail", reviewBroken.Any(p => p.Status == "broken") ? "Broken" : "Failed", string.Join(", ", reviewBroken.Select(p => p.Name)))
             : reviewRunning.Count > 0 ? new("pending", "Checking", string.Join(", ", reviewRunning.Select(p => p.Name)))
             : v.HumanActions.Contains("reviews") ? new("human", approvals > 0 ? $"{approvals} ✓ +more" : "Needs +1", reviewDetail)
@@ -1170,7 +1172,9 @@ public sealed partial class PrService
         sb.AppendLine();
         if (pr.Blockers.Count > 0)
         {
-            sb.AppendLine("## Blockers (agent-fixable)");
+            sb.AppendLine("## Blockers");
+            if (pr.Reviewers.Any(r => r.Vote == -5))
+                sb.AppendLine("Waiting for author is a reviewer hold. Fixing code or checks does not clear the vote.");
             foreach (var b in pr.Blockers) sb.AppendLine($"- {b}");
             sb.AppendLine();
         }

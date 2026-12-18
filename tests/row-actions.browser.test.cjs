@@ -2118,6 +2118,57 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
       assert.equal((await calls()).find(c=>c.method==='tiktokPr').key,retry);
     });
 
+    await t.test('Waiting for author stays visible on watched rows and beside Fix until the vote clears', async () => {
+      await reset();
+      const resize = width => send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
+      try {
+        await evaluate(`{
+          const pr=structuredClone(window.baseline.prs.find(p=>p.id===101));
+          S.scope='watched'; S.lane='blocked';
+          pr.isMine=false; pr.isWatched=true; pr.author={name:'LongAuthor'.repeat(40)};
+          pr.title='Long title '.repeat(30);
+          pr.lane='blocked'; pr.reviewers=[{name:'Other',vote:-10},{name:'Reviewer <A>',vote:-5,isRequired:false}];
+          pr.blockers=['Waiting for author: Reviewer <A>','Rejected by Other','Build failed: CI'];
+          pr.gates.build={state:'fail',label:'Failed',detail:'CI'};
+          pr.gates.reviews={state:'fail',label:'Waiting for author',detail:'Reviewer <A>, Rejected by Other'};
+          setSnapshot({...window.baseline,prs:[pr]});
+        }`);
+        for (const width of [900,1600]) {
+          await resize(width); await frame();
+          const row = await evaluate(`(()=>{
+            const main=document.querySelector('#rows .prmain'), bounds=main.getBoundingClientRect();
+            const badge=main.querySelector('.reviewer-hold'), fix=document.querySelector('#rows .row [data-act="triage"]');
+            const fits=el=>{const r=el.getBoundingClientRect();return r.width>0 && r.height>0 &&
+              r.left>=bounds.left && r.right<=bounds.right && el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight;};
+            return [badge.textContent,badge.title,main.querySelector('.row-lane').textContent,main.querySelector('.id').textContent,
+              [badge,main.querySelector('.row-lane'),main.querySelector('.id')].every(fits),
+              badge.getBoundingClientRect().right<=main.querySelector('.title').getBoundingClientRect().left,
+              fix.disabled,fix.title.includes(badge.title),!!document.querySelector('#rows .detail')];
+          })()`);
+          assert.deepEqual(row, ['Waiting for author','Waiting for author: Reviewer <A>','Blocked','!101',true,true,false,true,false], `${width}px`);
+        }
+        await clickControl('#rows .title');
+        await evaluate('syncCopilotButton(S.snap.prs[0].key)');
+        assert.match(await evaluate(`document.querySelector('#rows .pr-status').textContent`), /Waiting for author: Reviewer <A>.*Rejected by Other.*Build failed: CI/s);
+        assert.match(await evaluate(`document.querySelector('#rows .fix-home .reviewer-hold').textContent`), /Waiting for author: Reviewer <A>/);
+        assert.equal(await evaluate(`document.querySelector('#rows .fix-home [data-act="triage"]').disabled`), false);
+        assert.match(await evaluate(`document.querySelector('#rows .row [data-act="triage"]').getAttribute('aria-label')`), /Waiting for author: Reviewer <A>/);
+        await move(10,10); await frame();
+        await evaluate(`{
+          const snap=structuredClone(S.snap), pr=snap.prs[0];
+          pr.reviewers[1].vote=0; pr.blockers.shift(); pr.gates.reviews={state:'fail',label:'Rejected',detail:'Other'};
+          pr.title='Waiting for author'; setSnapshot(snap);
+        }`);
+        await frame();
+        assert.equal(await evaluate(`document.querySelectorAll('#rows .reviewer-hold').length`), 0);
+        assert.match(await evaluate(`document.querySelector('#rows .pr-status').textContent`), /Rejected by Other/);
+        assert.deepEqual(await calls(), []);
+      } finally {
+        await send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
+        await reset();
+      }
+    });
+
     await t.test('ordinary Approve preserves collapsed/expanded rows through pending, result and refresh without dialogs or duplicate votes', async () => {
       const key='sample-service-id:101';
       for (const [surface, expanded] of [['row',false],['row',true],['detail',true]]) for (const failure of [false,true]) {

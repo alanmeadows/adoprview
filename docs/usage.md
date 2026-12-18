@@ -134,9 +134,12 @@ each lane. Click a counter to filter by it.
     (set auto-complete) and/or **Publish** (a draft), alone or alongside +1
     when a review is also still needed. These are amber on your own PRs; on
     watched PRs the same buttons appear without amber.
-- **Blocked** — failures and required fixes: merge conflicts, a failed build or
-  check, unresolved comments, open review-bot findings, a rejecting vote, and so
-  on. These are what the inline Copilot Fix is for.
+- **Blocked** — reviewer holds, rejecting votes, merge conflicts, failed builds
+  or checks, unresolved comments and open review-bot findings. A **Waiting for
+  author** vote from any reviewer, even an optional reviewer on a watched PR,
+  appears beside the title until the vote changes. Expand the PR to see who
+  placed the hold and any other blockers. Copilot Fix is still available, but
+  fixing code does not clear a reviewer vote.
 - **Waiting** — other automated work (builds, checks, review bot) is pending,
   merge verification remains and no human action is available, or nothing is
   left but for ADO to complete the PR with its auto-complete ("Auto-complete is

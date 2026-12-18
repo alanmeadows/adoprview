@@ -182,7 +182,8 @@ real launch.
    action. The human can be you or another reviewer; it is not an ownership lane.
 2. **Blocked** — merge conflicts, failed build/status check, unresolved
    comments, open review-bot findings, missing work-item link, rejecting vote.
-   These are what "Triage" hands to Copilot.
+   A current Waiting for author vote (-5) takes precedence in the blocker list
+   and Reviews gate. Triage identifies it as a reviewer hold, not a code fix.
 3. **Waiting** — other automated builds/checks/review-bot gates are pending,
    or merge verification remains with no available human work
    (human actions stay highlighted so you can do them early). Automated review-

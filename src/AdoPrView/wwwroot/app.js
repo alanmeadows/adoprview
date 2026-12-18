@@ -107,7 +107,7 @@ const S = {
 
 const LANES = {
   needsHuman: { label: 'Needs Human', hint: 'Human actions available; merge preview may still be pending or unverified', short: 'Reviewer · PoP · Auto', c: 'var(--needs)' },
-  blocked: { label: 'Blocked', hint: 'Agent-fixable problems', short: 'Fix with agent', c: 'var(--blocked)' },
+  blocked: { label: 'Blocked', hint: 'Reviewer holds or issues to resolve', short: 'Holds or failures', c: 'var(--blocked)' },
   waiting: { label: 'Waiting', hint: 'Other automated work is pending, or merge verification remains with no human actions', short: 'Pending', c: 'var(--waiting)' },
   completed: { label: 'Completed', hint: 'PRs Azure DevOps completed (merged) in the last 7 days; read-only and not counted in active totals', short: 'Merged · 7 days', c: 'var(--ready)' },
 };
@@ -1249,18 +1249,25 @@ function relocateShelfRuns(key) {
 
 const humanText = a => ({ reviews: 'Human reviewer approval needed (+1)', pop: 'Proof of Presence — tap your security key', autocomplete: 'Auto-complete not set', publish: 'Draft — publish when ready' }[a] || a);
 
+function copilotButtonTitle(key, hold) {
+  const run = runForPr(key);
+  const title = runCancelable(run) ? run?.status === 'needs-attention'
+    ? 'Copilot task may still be active; show status and cancellation controls'
+    : 'Show the active inline Copilot run for this PR' : 'Fix PR with Copilot in an isolated Windows worktree; output stays inline';
+  return hold ? `${hold} — ${title}` : title;
+}
+
 function syncCopilotButton(key) {
   for (const button of document.querySelectorAll('[data-act="triage"]')) {
     if (button.closest('.pr')?.dataset.key !== key) continue;
+    const pr = findPr(key);
     const active = runActive(runForPr(key)), cancelable = runCancelable(runForPr(key)), busy = isBusy(key, 'triage');
     const expanded = button.classList.contains('mini');
     button.classList.toggle('running', active);
     button.classList.toggle('busy', busy);
     button.disabled = busy;
     button.innerHTML = svg(active || busy ? 'refresh' : 'spark') + (expanded ? ` ${cancelable ? 'Show run' : 'Fix PR'}` : '');
-    button.title = cancelable ? runForPr(key)?.status === 'needs-attention'
-      ? 'Copilot task may still be active; show status and cancellation controls'
-      : 'Show the active inline Copilot run for this PR' : 'Fix PR with Copilot in an isolated Windows worktree; output stays inline';
+    button.title = copilotButtonTitle(key, pr && reviewerHold(pr));
     button.setAttribute('aria-label', button.title);
     if (active || busy) button.setAttribute('aria-busy', 'true');
     else button.removeAttribute('aria-busy');
@@ -1396,7 +1403,7 @@ function syncReviewVoteControls(key) {
   }
 }
 
-function actionButtons(p) {
+function actionButtons(p, hold = reviewerHold(p)) {
   const out = {};
   const human = p.humanActions || [];
   const hot = p.isMine ? 'hot' : '';
@@ -1418,13 +1425,20 @@ function actionButtons(p) {
   else if (p.gates?.pop?.state === 'ok') out.pop = b('pop', 'key', '', 'done', 'Proof of Presence satisfied', 'disabled');
   if (p.autoCompleteBy) out.auto = b('cancelAuto', 'check', 'Auto', 'auto-set', autoCompleteTitle(p), 'aria-pressed="true"');
   else out.auto = b('autocomplete', 'zap', 'Auto', human.includes('autocomplete') ? hot : '', autoCompleteTitle(p), 'aria-pressed="false"');
-  out.fix = b('triage', 'spark', '', 'copilot', runCancelable(runForPr(p.key)) ? 'Show the inline Copilot run for this PR' : 'Fix PR with Copilot in an isolated Windows worktree; output stays inline');
+  out.fix = b('triage', 'spark', '', 'copilot', copilotButtonTitle(p.key, hold));
   out.open = b('open', 'ext', '', '', 'Open in Azure DevOps');
   return ['approval', 'publish', 'pop', 'auto', 'fix', 'open'].map(slot => `<span class="action-slot" data-slot="${slot}">${out[slot] || ''}</span>`).join('');
 }
 
+function reviewerHold(p) {
+  if (ignoredDraft(p)) return '';
+  const holds = (p.reviewers || []).filter(r => r.vote === -5);
+  return holds.length ? `Waiting for author: ${holds.map(r => r.name).join(', ')}` : '';
+}
+
 function renderPr(p, meta) {
   const open = S.expanded.has(p.key);
+  const hold = reviewerHold(p);
   const branch = `${esc(p.sourceBranch)} → ${esc(p.targetBranch)}`;
   const metaBits = [
     `<span class="row-lane" title="${esc(meta.hint)}">${meta.label}</span>`,
@@ -1434,26 +1448,27 @@ function renderPr(p, meta) {
   ];
   const tags = [];
   if (p.isDraft) tags.push('<span class="tag draft">Draft</span>');
-  if (!p.isMine) tags.push(`<span class="tag watch" title="${esc(p.author?.uniqueName || '')}">${avatar(p.author?.name)} ${esc(p.author?.name)}</span>`);
+  if (!p.isMine) tags.push(`<span class="tag watch" title="${esc(p.author?.uniqueName || '')}">${avatar(p.author?.name)} <span>${esc(p.author?.name)}</span></span>`);
   if (p.error) tags.push(`<span class="tag err" title="${esc(p.error)}">load error</span>`);
   return `<div class="pr ${open ? 'open' : ''}" data-key="${esc(p.key)}" style="--c:${meta.c}">
     <div class="id-cue" aria-hidden="true"><span><b>!${p.id} · </b><i>${esc(p.repo)}</i></span></div>
     <div class="row" data-act="toggle">
       <div class="c-pr" data-act="toggle" role="button" tabindex="0" aria-expanded="${open}">${svg('chev').replace('<svg', '<svg class="chev"')}
-        <div class="prmain">
+        <div class="prmain${hold ? ' has-hold' : ''}">
+          ${hold ? `<span class="tag err reviewer-hold" title="${esc(hold)}">Waiting for author</span>` : ''}
           <div class="title" title="${esc(p.title)}">${esc(p.title)}</div>
           <div class="meta">${mergeOrderBadge(p.key)}${tags.join('')}${metaBits.join('<span class="sep">·</span>')}</div>
         </div>
       </div>
       ${GATES.map((g) => gateCell(ignoredDraft(p) ? { gates: {} } : p, g)).join('')}
       <div class="c-upd" title="Updated ${esc(new Date(p.updated).toLocaleString())}\nCreated ${esc(new Date(p.created).toLocaleString())}">${ago(p.updated)}<small>age ${ago(p.created)}</small></div>
-      <div class="c-act">${actionButtons(p)}</div>
+      <div class="c-act">${actionButtons(p, hold)}</div>
     </div>
-    ${open ? renderDetail(p) : ''}
+    ${open ? renderDetail(p, hold) : ''}
   </div>`;
 }
 
-function renderDetail(p) {
+function renderDetail(p, hold = reviewerHold(p)) {
   if (ignoredDraft(p)) return `<div class="detail"><div class="full">
     <p>Ignored draft: no attention notifications or automatic merge checks. Publish it in Azure DevOps or turn off Ignore draft PRs in Settings to resume monitoring.</p>
     ${runsForPr(p.key).length ? runScopeNotice() + renderRunCard(p.key) + earlierRunCards(p.key) : ''}
@@ -1537,6 +1552,7 @@ function renderDetail(p) {
   const status = `<div class="card pr-status"><h3>Status</h3>
     <div class="body"><ul class="list blockers">${items.length ? items.map(([c, t]) => `<li><span class="dot ${c}"></span><span class="k">${esc(t)}</span></li>`).join('') : '<li><span class="dot ok"></span><span class="k">All gates satisfied</span></li>'}</ul></div></div>`;
   const fixHome = `<section class="full stack fix-home" aria-label="Fix PR">
+    ${hold ? `<div class="reviewer-hold"><strong>${esc(hold)}</strong>. Check with the reviewer before starting a fix.</div>` : ''}
     <div class="fix-toolbar"><strong>Fix with Copilot</strong>
       <button class="mini ${fixActive ? 'running' : ''} ${fixBusy ? 'busy' : ''}" data-act="triage" ${fixBusy ? 'disabled' : ''} ${fixActive || fixBusy ? 'aria-busy="true"' : ''}>${svg(fixActive || fixBusy ? 'refresh' : 'spark')} ${runCancelable(runForPr(p.key)) ? 'Show run' : 'Fix PR'}</button>
       <button class="mini" data-act="copyPrompt">${svg('copy')} Copy prompt</button></div>

@@ -408,6 +408,51 @@ foreach (var vote in new[] { -10, -5 })
         return Task.CompletedTask;
     });
 
+await Test("Waiting for author alone blocks a watched PR until the optional vote clears", () =>
+{
+    var pr = Pr(mine: false);
+    pr.IsWatched = true;
+    pr.Reviewers.Add(new("Optional", -5, false, false));
+    PrService.Classify(pr);
+    Check(pr.Lane == Lane.Blocked && pr.Blockers.Single() == "Waiting for author: Optional" &&
+        pr.Gates["reviews"] == new Gate("fail", "Waiting for author", "Optional"), "Optional reviewer hold was not explicit");
+
+    pr.IsDraft = pr.IsIgnoredDraft = true;
+    PrService.Classify(pr);
+    Check(pr.Lane == Lane.Waiting && pr.Blockers.Count == 0 && pr.Gates.Count == 0, "Hold overrode ignored draft");
+    pr.IsIgnoredDraft = false;
+    PrService.Classify(pr);
+    Check(pr.Lane == Lane.Blocked, "Monitored draft lost reviewer hold");
+
+    pr.Reviewers[0] = pr.Reviewers[0] with { Vote = 0 };
+    PrService.Classify(pr);
+    Check(pr.Lane == Lane.NeedsHuman && pr.Blockers.Count == 0 && pr.Gates["reviews"].State == "ok" &&
+        pr.HumanActions.SequenceEqual(["publish"]), "Cleared optional vote still blocks publication");
+    return Task.CompletedTask;
+});
+
+await Test("Waiting for author leads mixed failures until the last hold clears", () =>
+{
+    var pr = Pr(mergeStatus: "conflicts");
+    pr.Policies.Add(Policy("build", "rejected"));
+    pr.Reviewers.AddRange([new("Rejector", -10, true, false), new("Required", -5, true, false), new("Group", -5, false, true)]);
+    PrService.Classify(pr);
+    Check(pr.Lane == Lane.Blocked && pr.Blockers.Take(2).SequenceEqual(["Waiting for author: Required", "Waiting for author: Group"]) &&
+        pr.Blockers.Contains("Rejected by Rejector") && pr.Blockers.Contains("Build failed: build") && pr.Blockers.Any(b => b.StartsWith("Merge conflicts")),
+        "Reviewer holds or other blockers were hidden");
+    Check(pr.Gates["reviews"].Label == "Waiting for author" && pr.Gates["reviews"].Detail!.Contains("Rejected by Rejector"),
+        "Mixed review votes lost the hold or rejection");
+
+    pr.Reviewers.RemoveAt(1);
+    PrService.Classify(pr);
+    Check(pr.Blockers[0] == "Waiting for author: Group", "Remaining reviewer hold was lost");
+    pr.Reviewers[1] = pr.Reviewers[1] with { Vote = 10 };
+    PrService.Classify(pr);
+    Check(pr.Lane == Lane.Blocked && pr.Gates["reviews"].Label == "Rejected" && pr.Blockers.Count == 3,
+        "Clearing the last hold did not restore the other blockers");
+    return Task.CompletedTask;
+});
+
 foreach (var (kind, status) in new[] { ("build", "rejected"), ("status", "rejected"), ("review", "broken"), ("review", "rejected") })
     await Test(kind + " failed automation " + status + " remains Blocked", () =>
     {

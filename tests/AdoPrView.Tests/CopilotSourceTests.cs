@@ -305,6 +305,20 @@ static class CopilotSourceTests
                     "Custom instructions can bypass the required review gate");
                 if (custom) Check(source.Prompt.Contains(f.Store.Current.TriageInstructions!), "Custom task scope was discarded");
             });
+        await test("Waiting for author is a reviewer hold in copied and captured Fix prompts", async () =>
+        {
+            using var f = new Fixture();
+            f.Pr.Reviewers.Add(new("Optional", -5, false, false));
+            f.Pr.Reviewers.Add(new("Other", -10, true, false));
+            PrService.Classify(f.Pr);
+            var prompt = await f.Service.BuildTriagePromptAsync(f.Pr.Key);
+            Check(prompt == (await f.Service.GetCopilotSourceAsync(f.Pr.Key)).Prompt && prompt.Contains("reviewer hold") &&
+                prompt.Contains("Waiting for author: Optional") && prompt.Contains("Rejected by Other") && !prompt.Contains("agent-fixable"),
+                "Fix prompt misrepresented a reviewer hold or dropped another blocker");
+            f.Pr.Reviewers.Clear();
+            PrService.Classify(f.Pr);
+            Check(!(await f.Service.BuildTriagePromptAsync(f.Pr.Key)).Contains("reviewer hold"), "Stale hold in Fix prompt");
+        });
         await test("Fix prompt without configured reviewers or skill names no model or skill and keeps the description gate", async () =>
         {
             using var f = new Fixture();
