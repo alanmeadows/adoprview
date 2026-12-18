@@ -215,12 +215,17 @@ Stacked-source browser regressions also refresh a non-default-target PR to obser
 a ranked PR's source branch. They cover completed and in-flight analysis, cached
 and older reads, matching heads, unrelated identities, and fork-name collisions.
 Lane-switch tests hold synthetic replies through navigation and cancellation.
+Selection must match the whole eligible group at launch. Final checks only
+consider original members, and the browser filters those results again on
+each snapshot. A missing PR from a failed or capped active list is not a
+confirmed removal. Dropping a ranked step makes the rest suggestions, not
+a verified shorter sequence.
 The cumulative Git test substitutes a local fixture for HTTPS and checks that
 Git advertises the pinned target on the next fetch. Analysis retains these
 refs only in its disposable repository, separate from dashboard merge checks.
 
 ```powershell
-$env:ADOPRVIEW_TEST_FILTER = 'merge order bridge snapshot|merge order simulates cumulative Git'
+$env:ADOPRVIEW_TEST_FILTER = 'merge order bridge snapshot|merge order simulates cumulative Git|merge order checks original members|merge order reads fresh iteration|merge order distinguishes a failed active list'
 dotnet run --project tests\AdoPrView.Tests -c Release
 Remove-Item Env:\ADOPRVIEW_TEST_FILTER
 $env:ROW_TEST_FILTER = 'Needs Human merge order'

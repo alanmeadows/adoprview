@@ -124,6 +124,8 @@ public sealed class Snapshot
     public bool Refreshing { get; init; }
     public string? Error { get; init; }
     public List<string> RepoErrors { get; init; } = new();
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? IncompleteActiveRepos { get; init; }
     public Dictionary<string, string> DefaultBranches { get; init; } = new();
     public List<CompletedPr> Completed { get; init; } = new();
     public List<CompletedHistoryWarning> CompletedWarnings { get; init; } = new();

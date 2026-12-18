@@ -577,6 +577,79 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
       }
     });
 
+    await t.test('Needs Human merge order projects the original steps through lane changes and removals', async () => {
+      const { data } = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
+      const [a,b] = data.prs;
+      const c = { ...a, id:3, key:`${a.repoId}:3`, sourceBranch:'three' };
+      const added = { ...a, id:4, key:`${a.repoId}:4`, sourceBranch:'four' };
+      const publish = async (prs, extra={}) => {
+        await evaluate(`setSnapshot(${JSON.stringify({...data,prs,...extra})})`); await frame();
+      };
+      const text = id => evaluate(`document.querySelector('#mergeOrder${id}').textContent`);
+      const start = () => clickControl('#mergeOrderToggle');
+      await reset();
+      try {
+        await evaluate(`{
+          window.projectSettings=S.settings;window.projectRpc=window.MockHost.rpc;window.projectStops=0;
+          window.MockHost.rpc=(method,p)=>{
+            if(method==='cancelMergeOrder'){window.projectStops++;return Promise.resolve({cancelled:true});}
+            if(method!=='analyzeMergeOrder')return window.projectRpc(method,p);
+            return new Promise(resolve=>window.projectFinish=(closed=false)=>{
+              const keys=p.keys.filter(key=>!closed||!key.endsWith(':2')).sort();
+              resolve({runId:p.runId,status:'complete',base:'a'.repeat(40),order:keys.reverse(),shortened:closed,
+                rows:keys.map(key=>({key,status:'passed',detail:'Go vet passed.'}))});
+            });
+          };
+          onHostMessage({event:'settings',data:{...S.settings,mergeOrderAllowValidation:true,hidden:[],ignoreDrafts:false}});
+        }`);
+        await publish([a,b,c]);
+        await clickControl('[data-lane="needsHuman"]'); await start();
+        await clickControl('[data-lane="blocked"]');
+        await publish([a,{...b,lane:'blocked'},c,added]);
+        await evaluate('window.projectFinish()'); await frame();
+        assert.equal(await evaluate('window.projectStops'), 0);
+        assert.deepEqual(await mergeRows(), [[b.key,'']]);
+        await clickControl('[data-lane="needsHuman"]');
+        assert.deepEqual(await mergeRows(), [[c.key,'Suggested #1'],[a.key,'Suggested #2'],[added.key,'']]);
+        assert.match(await text('Scope'), /1 omitted .* 1 new, not analyzed/);
+        assert.match(await text('Status'), /2 suggested .* 0 unranked.*not revalidated/);
+        assert.doesNotMatch(await evaluate(`document.querySelector('#statusline').textContent`), /verified merge order/i);
+        await clickControl('#mergeOrderReasons summary');
+        assert.match(await text('ReasonList'), /!3 .*Suggested #1.*Original run:.*!1 .*Suggested #2/);
+        assert.doesNotMatch(await text('ReasonList'), /![24]/);
+        await publish([a,added]);
+        assert.deepEqual(await mergeRows(), [[a.key,'Suggested #1'],[added.key,'']]);
+        assert.doesNotMatch(await text('ReasonList'), /![234]/);
+        await publish([added]);
+        assert.deepEqual(await mergeRows(), [[added.key,'']]);
+        assert.match(await text('Status'), /None of the original PRs/);
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderReasons').hidden`), true);
+        assert.equal(await text('ReasonList'), '');
+
+        await publish([a,b,c]); await start();
+        await evaluate('window.projectFinish(true)'); await frame();
+        assert.deepEqual(await mergeRows(), [[c.key,'Suggested #1'],[a.key,'Suggested #2'],[b.key,'']]);
+        await publish([a,b,c,added]);
+        assert.doesNotMatch(await text('ReasonList'), /![24]/, 'Native closure takes precedence over an older dashboard');
+        await publish([{...a,currentSourceCommit:'e'.repeat(40)},b,c]);
+        assert.match(await text('Status'), /source commit for !1 changed/);
+
+        for (const [prs,extra] of [
+          [[a,{...b,error:'Read failed',lane:'waiting'}],{}],
+          [[a],{incompleteActiveRepos:['example/demo/shared name']}],
+        ]) {
+          await publish([a,b]); await start(); await publish(prs,extra);
+          assert.equal(await evaluate('window.projectStops'), 0);
+          await evaluate('window.projectFinish()'); await frame();
+          assert.equal(await evaluate('mergeOrderRanks.size'), 0);
+          assert.match(await text('Status'), /could not verify/);
+        }
+      } finally {
+        await evaluate('window.MockHost.rpc=window.projectRpc;clearMergeOrder();MO.open=false;S.settings=window.projectSettings;');
+        await reset();
+      }
+    });
+
     await t.test('Needs Human merge order keeps local blockers separate from ADO and clears zero-rank evidence', async () => {
       const envelope = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
       const first = envelope.data.prs[0];
@@ -722,6 +795,11 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
           assert.match(details, /Git only #2.*Go vet not verified: fixture timeout/);
           assert.match(details, /Known Go rejection/);
           assert.doesNotMatch(details, /#3/);
+          await evaluate(`setSnapshot({...window.fallbackSnapshot,prs:window.fallbackSnapshot.prs.slice(0,2)})`);
+          await frame();
+          assert.match(await statusText(), /0 unranked/);
+          assert.doesNotMatch(await statusText(), /suggested|Go failure/);
+          assert.doesNotMatch(await evaluate(`document.querySelector('#mergeOrderReasonList').textContent`), /Known Go rejection/);
           await evaluate(`onHostMessage({event:'snapshot',data:window.fallbackSnapshot})`);
           await frame();
           assert.equal(await evaluate('mergeOrderRanks.size'), 2, 'An unchanged refresh retains same-run fallback ranks');
@@ -735,7 +813,6 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
             `defaultBranches:{}`,
             `prs:window.fallbackSnapshot.prs.map((p,i)=>i===0?{...p,currentSourceCommit:null}:p)`,
             `prs:window.fallbackSnapshot.prs.map(p=>({...p,currentTargetCommit:'e'.repeat(40),currentTargetRead:4}))`,
-            `prs:window.fallbackSnapshot.prs.filter((_,i)=>i!==2)`,
             `error:'Synthetic refresh failure'`,
           ]) {
             await start();
@@ -1067,33 +1144,24 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
               ?{...p,lane:'needsHuman',[missingField]:null,mergeCheckError:'Fixture ref unavailable'}
               :{...p,lane:'needsHuman',mergeStatus:'succeeded'})}});
           onHostMessage({event:'snapshot',data:window.eligibilityBase});`);
-        const observed = [];
         for (const [id, repo, missingField] of [
           [5, 'example/demo/shared name', 'currentSourceCommit'], [4, '', 'currentTargetCommit'],
         ]) {
           await selectRepo(repo);
           await start();
           await evaluate(`window.publishEligibility(${id},${JSON.stringify(missingField)});`);
-          const cancelled = await evaluate('window.mergeCancelled === window.mergeRequest.runId');
-          await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
-          await frame();
-          observed.push([id, cancelled, await evaluate(`document.querySelectorAll('[data-merge-rank]').length`)]);
-          await evaluate(`onHostMessage({event:'snapshot',data:window.eligibilityBase});`);
-        }
-        assert.deepEqual(observed, [[5, false, 0], [4, false, 0]],
-          'A same-repo or second-repo ref timeout must not cancel the run or allow unverifiable ranks');
-
-        for (const [id, repo, reason] of [
-          [5, 'example/demo/shared name', /eligible Needs Human PRs changed/], [4, '', /More than one repository/],
-        ]) {
-          await selectRepo(repo);
-          await start();
+          assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
           await evaluate(`window.publishEligibility(${id});`);
-          assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), true);
+          assert.equal(await evaluate('window.mergeCancelled === window.mergeRequest.runId'), false);
           await evaluate(`window.mergeReply(['fixture:2','fixture:1']);`);
           await frame();
-          assert.equal(await evaluate(`document.querySelectorAll('[data-merge-rank]').length`), 0);
-          assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), reason);
+          const ranked = (await rows()).filter(([,rank])=>rank);
+          assert.deepEqual(ranked, [['fixture:2','Merge order #1'],['fixture:1','Merge order #2']]);
+          assert.match(await evaluate(`document.querySelector('#mergeOrderScope').textContent`), /1 new, not analyzed/);
+          assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /2 of 2 verified/);
+          await evaluate(`onHostMessage({event:'snapshot',data:window.eligibilityBase});`);
+          await evaluate(`window.publishEligibility(${id},${JSON.stringify(missingField)});`);
+          assert.deepEqual((await rows()).filter(([,rank])=>rank), ranked, 'An added PR with unreadable refs is outside the analysis');
           await evaluate(`onHostMessage({event:'snapshot',data:window.eligibilityBase});`);
         }
         await selectRepo('example/demo/shared name');
@@ -1170,7 +1238,9 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
           document.querySelectorAll('[data-merge-rank]').length===0`), true);
         await move(10, 10); await frame();
         assert.deepEqual((await rows()).map(p => p[0]), unranked.map(p => p[0]).filter(key => key !== 'fixture:2'));
-        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /eligible Needs Human PRs changed.*Refresh/);
+        assert.deepEqual((await rows())[0], ['fixture:1', 'Suggested #1']);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /shortened sequence was not revalidated/);
+        assert.doesNotMatch(await evaluate(`document.querySelector('#mergeOrderReasonList').textContent`), /!2/);
         await evaluate(`{
           setSnapshot({...S.snap,defaultBranches:{'example/demo/shared name':'refs/heads/trunk'}});
           const filter=document.querySelector('#repoFilter');

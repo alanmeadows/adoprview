@@ -222,6 +222,13 @@ stopping the analysis. Return to **Needs Human** to see progress, the result
 and **Step details**, or the reason the result went stale. Only **Needs Human**
 shows ranks and changes row order.
 
+Each run covers only the PRs that were eligible when you started it. New
+PRs stay unranked, even if another repository becomes eligible. If a PR
+leaves **Needs Human** or closes, it drops out of the steps and the remaining
+PRs keep their relative order. If a ranked step drops out, **Suggested #N**
+means the shorter sequence was **not** revalidated. The step details refer
+to the original run. Run again to check the new sequence or include new PRs.
+
 Choose **Cancel** to stop a run. **Analyze merge order** stays disabled until
 the run and its cleanup finish. Select it again to start a fresh analysis,
 or choose **Close** to dismiss the card and restore the default order.
@@ -252,10 +259,10 @@ rejected by Go remains unranked after fallback; conflicts, changed submodule
 pins and unverified Git merges never earn ranks. **Step details** explains
 unranked rows. A refresh with unchanged inputs keeps the results. Changing
 the search, repository, scope or analysis settings removes badges and ranks.
-The app also removes them if eligible PRs, their revisions or strategies,
-or the default branch change or can no longer be verified. If that happens,
-refresh **Needs Human** and select **Analyze
-merge order** again before merging the next PR.
+The app also removes them if a remaining PR's revision or strategy changes,
+the target moves, or the app can't verify the inputs. A failed or incomplete
+read isn't proof that a PR closed. Refresh **Needs Human** and select
+**Analyze merge order** again before merging the next PR.
 
 Copilot sees only opaque candidate IDs, shared-path counts, and ancestry
 relationships. A deterministic fallback is labeled with the reason when

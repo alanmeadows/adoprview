@@ -445,7 +445,16 @@ static class ExplainTests
             f.SourceHead = Fixture.Target;
             await Throws<InvalidOperationException>(() => f.Service.ReadMergeOrderPinAsync(f.Pr, default));
             f.SourceHead = Fixture.Source; f.FreshDraft = true;
-            await Throws<InvalidOperationException>(() => f.Service.ReadMergeOrderPinAsync(f.Pr, default));
+            await Throws<PrNoLongerEligibleException>(() => f.Service.ReadMergeOrderPinAsync(f.Pr, default));
+            f.FreshDraft = false;
+            foreach (var state in new[] { "completed", "abandoned" })
+            {
+                f.FreshStatus = state;
+                await Throws<PrNoLongerEligibleException>(() => f.Service.ReadMergeOrderPinAsync(f.Pr, default));
+            }
+            f.FreshStatus = "";
+            try { await f.Service.ReadMergeOrderPinAsync(f.Pr, default); throw new Exception("Unknown PR status accepted"); }
+            catch (InvalidOperationException ex) { Check(ex is not PrNoLongerEligibleException, "Unknown status treated as closure"); }
         });
         await test("merge order reports an invalid captured ADO identity without faulting the run", async () =>
         {

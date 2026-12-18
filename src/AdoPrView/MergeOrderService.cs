@@ -15,7 +15,7 @@ internal sealed record MergeOrderProgress(Guid RunId, string Stage, int Verified
 internal sealed record MergeOrderRow(string Key, string Status, string Detail, string? Strategy = null, bool Assumed = false,
     int? ConflictAfterStep = null, string[]? BlockedBy = null, string? TargetStatus = null);
 internal sealed record MergeOrderResult(Guid RunId, string Status, string Detail, string Planner, string? Base,
-    string[] Order, MergeOrderRow[] Rows, string? GitOnlyReason = null, string? PlannerReason = null);
+    string[] Order, MergeOrderRow[] Rows, string? GitOnlyReason = null, string? PlannerReason = null, bool Shortened = false);
 internal sealed record MergeOrderPlan(string Planner, string[] Order, string? GitOnlyReason, string? PlannerReason, bool GoStarted);
 
 internal sealed class MergeOrderToolsException() : InvalidOperationException("Copilot did not confirm an empty tool inventory.");
@@ -119,6 +119,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         deadline.CancelAfter(TimeSpan.FromMinutes(8));
         var ct = deadline.Token;
         var rows = new Dictionary<string, MergeOrderRow>(StringComparer.Ordinal);
+        var omitted = new HashSet<string>(StringComparer.Ordinal);
         var order = Array.Empty<string>();
         var planner = "notRun";
         string? plannerReason = null;
@@ -134,8 +135,9 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         void Progress(string stage, int verified = 0, int trials = 0, int simulated = 0) =>
             progress(new(request.RunId, stage, verified, selection.Members.Length, trials, @base, timeoutMinutes, gitOnlyReason, simulated));
         MergeOrderResult Result(string status, string detail) => new(request.RunId, status, detail, planner, @base,
-            status == "complete" ? order : [], selection.Members.Select(p => rows.GetValueOrDefault(p.Key) ??
-                new(p.Key, "notChecked", "Not checked in this analysis.")).ToArray(), gitOnlyReason, plannerReason);
+            status == "complete" ? order.Where(k => !omitted.Contains(k)).ToArray() : [],
+            selection.Members.Where(p => !omitted.Contains(p.Key)).Select(p => rows.GetValueOrDefault(p.Key) ??
+                new(p.Key, "notChecked", "Not checked in this analysis.")).ToArray(), gitOnlyReason, plannerReason, order.Any(omitted.Contains));
 
         try
         {
@@ -146,6 +148,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 var member = selection.Members.Single(m => m.Key == pr.Key);
                 PinnedPr pin;
                 try { pin = await prs.ReadMergeOrderPinAsync(pr, ct); }
+                catch (PrNoLongerEligibleException) { omitted.Add(pr.Key); continue; }
                 catch (InvalidOperationException) { return Result("stale", "ADO could not confirm a current PR revision. Refresh and rerun."); }
                 catch (Exception ex) when (IsPinFailure(ex))
                 {
@@ -213,20 +216,20 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             try { await prs.VerifyMergeOrderDefaultBranchAsync(selection.Group, ct); }
             catch (Exception ex) when (IsPinFailure(ex))
             { return Result("stale", "The repository's default branch could not be reverified. Refresh and rerun."); }
-            foreach (var (pr, pin) in adapters.Values)
-            {
-                PinnedPr fresh;
-                try { fresh = await prs.ReadMergeOrderPinAsync(pr, ct); }
-                catch (Exception ex) when (IsPinFailure(ex)) { return Result("stale", "The pinned inputs could not be reverified. Refresh and rerun."); }
-                if (!SamePin(pin, fresh)) return Result("stale", "A pinned PR or target changed during analysis. Refresh and rerun.");
-            }
             try
             {
-                var now = prs.SelectMergeOrder(request).Selection;
-                if (now.Group != selection.Group || !now.Members.SequenceEqual(selection.Members))
-                    return Result("stale", "The visible group or a revision changed. Refresh and rerun.");
+                prs.CheckMergeOrderMembers(request, selection, omitted);
+                foreach (var (pr, pin) in adapters.Values)
+                {
+                    if (omitted.Contains(pr.Key)) continue;
+                    PinnedPr fresh;
+                    try { fresh = await prs.ReadMergeOrderPinAsync(pr, ct); }
+                    catch (PrNoLongerEligibleException) { omitted.Add(pr.Key); continue; }
+                    if (!SamePin(pin, fresh)) return Result("stale", "A pinned PR or target changed during analysis. Refresh and rerun.");
+                }
+                prs.CheckMergeOrderMembers(request, selection, omitted);
             }
-            catch (InvalidOperationException) { return Result("stale", "The visible Needs Human group changed. Refresh and rerun."); }
+            catch (Exception ex) when (IsPinFailure(ex)) { return Result("stale", "The pinned inputs could not be reverified. Refresh and rerun."); }
             ct.ThrowIfCancellationRequested();
             return Result("complete", !outcome.GoStarted ? "Copilot and Go validation skipped."
                 : gitOnlyReason is not null ? "Go vet not verified: " + gitOnlyReason

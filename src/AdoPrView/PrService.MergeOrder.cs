@@ -8,8 +8,8 @@ namespace AdoPrView;
 internal sealed record MergeOrderRequest(Guid RunId, string Lane, string Scope, string Query, string Repo, string[] Keys);
 
 internal sealed record MergeOrderGroup(string Org, Guid Project, Guid Repo, string Target);
-internal sealed record MergeOrderMember(string Key, string Source, string Target, string? Head, string? Base, int? Iteration, string? Strategy);
-internal sealed record MergeOrderSelection(MergeOrderGroup Group, MergeOrderMember[] Members);
+internal sealed record MergeOrderMember(string Key, int Id, bool Fork, string Source, string Target, string? Head, string? Base, int? Iteration, string? Strategy);
+internal sealed record MergeOrderSelection(MergeOrderGroup Group, string RepoKey, MergeOrderMember[] Members);
 
 public sealed partial class PrService
 {
@@ -25,15 +25,7 @@ public sealed partial class PrService
             request.Keys.Any(k => string.IsNullOrEmpty(k) || k.Length > 80))
             throw new InvalidOperationException($"Select up to {MergeOrderService.MaxCandidates} eligible PRs from one target in Needs Human. Narrow the filters if needed.");
         if (snapshot.Error is not null) throw new InvalidOperationException("Refresh Needs Human before analyzing merge order.");
-        var hidden = settings.Hidden.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var terms = request.Query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        var visible = snapshot.Prs.Where(p =>
-            p.IsActive && !p.IsDraft && !p.IsIgnoredDraft && p.Lane == Lane.NeedsHuman && p.Error is null &&
-            !p.IsHidden && !hidden.Contains(p.Key) &&
-            (request.Scope == "all" || p.IsMine || request.Scope == "watched" && p.IsWatched) &&
-            (request.Repo.Length == 0 || request.Repo == RepoRef.KeyFor(p.Org, p.Project, p.Repo)) &&
-            terms.All(t => $"{p.Id} !{p.Id} {p.Title} {p.SourceBranch} {p.Repo} {p.Author.Name} {p.Author.UniqueName}"
-                .Contains(t, StringComparison.OrdinalIgnoreCase)))
+        var visible = MergeOrderView(snapshot, settings, request)
             .Select(p => (Pr: p, Group: Group(p, snapshot.DefaultBranches)))
             .Where(p => p.Group is not null).ToArray();
         var first = visible.SingleOrDefault(p => p.Pr.Key == request.Keys[0]);
@@ -44,8 +36,53 @@ public sealed partial class PrService
         var prs = visible.Select(p => p.Pr).OrderBy(p => p.Key, StringComparer.Ordinal).ToArray();
         if (!prs.Select(p => p.Key).SequenceEqual(request.Keys.Order(StringComparer.Ordinal)))
             throw new InvalidOperationException("The visible Needs Human group changed. Refresh and retry.");
-        return (new(group, prs.Select(p => new MergeOrderMember(p.Key, p.SourceBranch, p.TargetRef, p.MergeOrderSourceCommit,
-            p.CurrentTargetCommit, p.MergeOrderIteration, p.MergeStrategy)).ToArray()), prs);
+        return (new(group, RepoRef.KeyFor(first.Pr.Org, first.Pr.Project, first.Pr.Repo), prs.Select(MergeOrderMemberFor).ToArray()), prs);
+    }
+
+    static IEnumerable<PrView> MergeOrderView(Snapshot snapshot, AppSettings settings, MergeOrderRequest request)
+    {
+        var hidden = settings.Hidden.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var terms = request.Query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return snapshot.Prs.Where(p =>
+            p.IsActive && !p.IsDraft && !p.IsIgnoredDraft && p.Lane == Lane.NeedsHuman && p.Error is null &&
+            !p.IsHidden && !hidden.Contains(p.Key) &&
+            (request.Scope == "all" || p.IsMine || request.Scope == "watched" && p.IsWatched) &&
+            (request.Repo.Length == 0 || request.Repo == RepoRef.KeyFor(p.Org, p.Project, p.Repo)) &&
+            terms.All(t => $"{p.Id} !{p.Id} {p.Title} {p.SourceBranch} {p.Repo} {p.Author.Name} {p.Author.UniqueName}"
+                .Contains(t, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    static MergeOrderMember MergeOrderMemberFor(PrView p) => new(p.Key, p.Id, p.IsFork, p.SourceBranch, p.TargetRef,
+        p.MergeOrderSourceCommit, p.CurrentTargetCommit, p.MergeOrderIteration, p.MergeStrategy);
+
+    internal void CheckMergeOrderMembers(MergeOrderRequest request, MergeOrderSelection selection, HashSet<string> omitted) =>
+        CheckMergeOrderMembers(Current, _store.Current, request, selection, omitted);
+
+    internal static void CheckMergeOrderMembers(Snapshot snapshot, AppSettings settings, MergeOrderRequest request,
+        MergeOrderSelection selection, HashSet<string> omitted)
+    {
+        if (snapshot.Error is not null) throw new InvalidOperationException("Dashboard refresh failed.");
+        var visible = MergeOrderView(snapshot, settings, request).Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
+        foreach (var member in selection.Members)
+        {
+            if (omitted.Contains(member.Key)) continue;
+            var pr = snapshot.Prs.SingleOrDefault(p => p.Key == member.Key);
+            if (pr?.Error is not null || (pr is null && snapshot.IncompleteActiveRepos?.Contains(selection.RepoKey) == true &&
+                !snapshot.Completed.Any(c => c.Key == member.Key)))
+                throw new InvalidOperationException("The dashboard could not verify a selected PR.");
+            if (pr is null || !pr.IsActive || pr.IsDraft || pr.IsIgnoredDraft || pr.IsHidden || settings.Hidden.Contains(pr.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                omitted.Add(member.Key);
+                continue;
+            }
+            if (Identity(pr) != selection.Group || RepoRef.KeyFor(pr.Org, pr.Project, pr.Repo) != selection.RepoKey ||
+                string.IsNullOrEmpty(pr.CurrentSourceCommit) || string.IsNullOrEmpty(pr.CurrentTargetCommit))
+                throw new InvalidOperationException("The repository, target or revision could not be verified.");
+            if (!visible.Contains(member.Key)) { omitted.Add(member.Key); continue; }
+            if (Group(pr, snapshot.DefaultBranches) != selection.Group || MergeOrderMemberFor(pr) != member ||
+                !pr.CurrentSourceCommit.Equals(member.Head, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("A selected PR or target revision changed.");
+        }
     }
 
     static MergeOrderGroup? Identity(PrView pr) =>
