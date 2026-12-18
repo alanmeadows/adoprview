@@ -1244,12 +1244,25 @@ static class MergeChecksTests
                 "The retry cleared the failure before full refresh evidence arrived, or never cleared it");
         });
 
+        await test("merge order distinguishes a failed active list from an empty repository", async () =>
+        {
+            using var f = new Fixture();
+            f.Add(); f.Add("repo-two");
+            f.FailLists.Add("repo-two");
+            await f.Service.RefreshAsync();
+            Check(f.Service.Current.IncompleteActiveRepos is ["offline/project/repo-two"], "Missing or unscoped list failure");
+            f.FailLists.Clear();
+            await f.Service.RefreshAsync();
+            Check(f.Service.Current.IncompleteActiveRepos is null, "Recovered active list is still marked incomplete");
+        });
+
         await test("active list: a full 1000-PR page warns that some PRs may be missing", async () =>
         {
             using var f = new Fixture();
             f.Store.Current.IgnoreDrafts = true;
             for (var id = 1; id <= 1000; id++) f.Add(id: id).Draft = true;
             await f.Service.RefreshAsync();
+            Check(f.Service.Current.IncompleteActiveRepos is ["offline/project/repo-one"], "Capped list looked complete");
             Check(f.Service.Current.RepoErrors.SequenceEqual(new[] { "repo-one: Showing the first 1000 active PRs; some PRs may be missing." }),
                 "Active cap did not warn: " + string.Join("|", f.Service.Current.RepoErrors));
         });

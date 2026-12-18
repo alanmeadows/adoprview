@@ -43,14 +43,15 @@
     </div>
   </header>
   <div class="statusline" id="statusline"></div>
-  <section class="merge-order-panel" id="mergeOrderPanel" aria-label="Needs Human merge order" hidden>
-    <div class="merge-order-fields">
-      <button class="btn" id="mergeOrderStop" type="button" hidden>Cancel</button>
-      <button class="btn" id="mergeOrderClear" type="button" disabled>Clear</button>
-    </div>
-    <div class="small" id="mergeOrderScope"></div>
-    <p id="mergeOrderStatus" role="status"></p>
-    <div class="merge-order-detail-slot">
+  <section class="card merge-order-panel" id="mergeOrderPanel" aria-label="Needs Human merge order" hidden>
+    <h3 id="mergeOrderHeading" tabindex="-1">Merge order
+      <span class="grow cnt" id="mergeOrderState"></span>
+      <button class="mini" id="mergeOrderStop" type="button" hidden>Cancel</button>
+      <button class="mini" id="mergeOrderClear" type="button">Close</button>
+    </h3>
+    <div class="body">
+      <div class="small" id="mergeOrderScope"></div>
+      <div id="mergeOrderStatus" role="status"><span id="mergeOrderMessage"></span><div class="small" id="mergeOrderContext"></div></div>
       <details id="mergeOrderReasons" hidden><summary>Step details</summary><ul id="mergeOrderReasonList"></ul></details>
     </div>
   </section>

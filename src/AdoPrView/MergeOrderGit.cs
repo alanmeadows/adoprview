@@ -155,20 +155,22 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
             throw new IOException("Could not create the isolated bare Git repository.");
     }
 
-    ProcessStartInfo FetchCommand(string url, string authorization, string[] pins, bool retain)
+    ProcessStartInfo FetchCommand(string url, string authorization, string[] pins, int firstPin = 0)
     {
         if (pins.Length == 0 || pins.Any(sha => !ObjectId.IsMatch(sha)) || !Uri.TryCreate(url, UriKind.Absolute, out var remote) ||
             remote.Scheme != "https" || remote.Host != "dev.azure.com" || !remote.IsDefaultPort || remote.UserInfo.Length != 0)
             throw new InvalidDataException("Git fetch requires a checked Azure DevOps HTTPS remote and a pinned SHA.");
-        // Keep a bounded set of negotiation tips in the bare cache. FETCH_HEAD alone isn't advertised as a have.
-        var specs = retain ? pins.Select((sha, i) => $"+{sha}:refs/adoprview/pin-{i}").ToArray() : pins;
+        // Keep prior tips for negotiation in this repository. FETCH_HEAD alone isn't advertised as a have.
+        var specs = pins.Select((sha, i) => $"+{sha}:refs/adoprview/pin-{firstPin + i}");
         return Command(["fetch", "--no-tags", "--no-auto-maintenance", "--no-recurse-submodules", "--", url, .. specs], authorization);
     }
 
-    internal async Task<bool> FetchAsync(string url, string authorization, string sha, CancellationToken ct)
+    internal async Task<bool> FetchAsync(string url, string authorization, string sha, int pinIndex, CancellationToken ct,
+        Func<ProcessStartInfo, CancellationToken, Task<MergeOrderCommand>>? fetch = null)
     {
-        var fetch = await MergeOrderProcess.RunAsync(FetchCommand(url, authorization, [sha], false), ct);
-        if (fetch.ExitCode != 0) return false;
+        var command = FetchCommand(url, authorization, [sha], pinIndex);
+        var result = fetch is null ? await MergeOrderProcess.RunAsync(command, ct) : await fetch(command, ct);
+        if (result.ExitCode != 0) return false;
         var verified = await RunAsync(["rev-parse", "--verify", "FETCH_HEAD^{commit}"], ct);
         return verified.ExitCode == 0 && verified.Text == sha;
     }
@@ -176,7 +178,7 @@ internal sealed class MergeOrderGit(string directory) : IMergeOrderGit
     internal async Task FetchPinsAsync(string url, string authorization, string[] pins,
         Func<ProcessStartInfo, CancellationToken, Task<MergeOrderCommand>> fetch, CancellationToken ct)
     {
-        var result = await fetch(FetchCommand(url, authorization, pins, true), ct);
+        var result = await fetch(FetchCommand(url, authorization, pins), ct);
         if (result.ExitCode != 0)
             throw new IOException("Git could not fetch the pinned commits. Check repository access and refresh.");
         var verified = await RunAsync(["rev-parse", .. pins.Select((_, i) => $"refs/adoprview/pin-{i}^{{commit}}")], ct);

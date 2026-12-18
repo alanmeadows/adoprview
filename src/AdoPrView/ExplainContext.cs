@@ -11,6 +11,7 @@ internal sealed record ExplainRevision(string Key, int Id, string Title, string 
     string TargetCommit = "", string SourceRef = "", string TargetRef = "");
 internal sealed record ExplainChange(int Index, string Path, string? OriginalPath, string Kind, bool Folder);
 internal sealed record PinnedPr(ExplainRevision Revision, string Strategy, bool Fork);
+internal sealed class PrNoLongerEligibleException(string message) : InvalidOperationException(message);
 
 internal sealed class ExplainContext : IDisposable
 {
@@ -86,10 +87,14 @@ internal sealed class ExplainContext : IDisposable
 
     static void CheckVideoEligibility(JsonNode fresh, bool requireActive, bool ignoreDrafts)
     {
+        if (requireActive && S(fresh["status"]) is "completed" or "abandoned")
+            throw new PrNoLongerEligibleException("This PR is no longer active. Refresh before continuing.");
         if (requireActive && S(fresh["status"]) != "active")
             throw new InvalidOperationException("This PR is no longer active. Refresh before continuing.");
-        if (ignoreDrafts && (fresh["isDraft"] is null || fresh["isDraft"]!.GetValue<bool>()))
+        if (ignoreDrafts && fresh["isDraft"] is null)
             throw new InvalidOperationException("This PR is a draft or its draft state is unknown. Refresh before continuing.");
+        if (ignoreDrafts && fresh["isDraft"]!.GetValue<bool>())
+            throw new PrNoLongerEligibleException("This PR is a draft or its draft state is unknown. Refresh before continuing.");
     }
 
     static string RepoApi(PrView pr)

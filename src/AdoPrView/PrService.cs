@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.IO;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -158,13 +159,15 @@ public sealed partial class PrService
         try
         {
             Publish(new Snapshot { Prs = prev.Prs, LastRefresh = prev.LastRefresh, Refreshing = true, Error = prev.Error, Me = prev.Me, RepoErrors = prev.RepoErrors, MergeCheckStatus = prev.MergeCheckStatus, OrderRevision = prev.OrderRevision,
-                Completed = prev.Completed, CompletedWarnings = prev.CompletedWarnings, DefaultBranches = prev.DefaultBranches });
+                Completed = prev.Completed, CompletedWarnings = prev.CompletedWarnings, DefaultBranches = prev.DefaultBranches,
+                IncompleteActiveRepos = prev.IncompleteActiveRepos });
             var settings = _store.Current;
             var repos = settings.Repos.ToList();
             var hidden = new HashSet<string>(settings.Hidden, StringComparer.OrdinalIgnoreCase);
             var heads = new ConcurrentDictionary<string, Lazy<Task<MergeHeadRead>>>(StringComparer.Ordinal);
             var results = new ConcurrentBag<PrView>();
             var repoErrors = new ConcurrentBag<string>();
+            var incompleteActiveRepos = new ConcurrentBag<string>();
             var completed = new ConcurrentBag<CompletedPr>();
             var completedWarnings = new ConcurrentBag<CompletedHistoryWarning>();
             // Error also covers enrichment failures after a successful detail read; only a failed detail read may yield to history.
@@ -184,8 +187,13 @@ public sealed partial class PrService
                     meName = me.Name;
                     history = CompletedHistoryAsync(repo, me.Id, hidden, since, settings.CompletedHistoryLimit, completed, completedWarnings);
                     var list = await _ado.GetAsync($"{Api(repo.Org, repo.Project)}git/repositories/{Esc(repo.Repo)}/pullrequests?searchCriteria.status=active&$top=1000&api-version=7.1");
-                    if (list["value"] is JsonArray { Count: >= 1000 })
+                    if (list["value"] is not JsonArray activeList)
+                        throw new InvalidDataException("Azure DevOps did not return an active PR list.");
+                    if (activeList.Count >= 1000)
+                    {
+                        incompleteActiveRepos.Add(repo.Key);
                         repoErrors.Add($"{repo.Repo}: Showing the first 1000 active PRs; some PRs may be missing.");
+                    }
                     var work = new List<Task>();
                     foreach (var pr in Arr(list["value"]))
                     {
@@ -223,7 +231,11 @@ public sealed partial class PrService
                     }
                     await Task.WhenAll(work);
                 }
-                catch (Exception ex) { repoErrors.Add($"{repo.Repo}: {ex.Message}"); }
+                catch (Exception ex)
+                {
+                    incompleteActiveRepos.Add(repo.Key);
+                    repoErrors.Add($"{repo.Repo}: {ex.Message}");
+                }
                 await history;
             }));
 
@@ -242,6 +254,7 @@ public sealed partial class PrService
 
             Publish(new Snapshot { Prs = active, LastRefresh = _time.GetUtcNow(), Me = meName ?? prev.Me,
                 RepoErrors = repoErrors.ToList(), MergeCheckStatus = MergeCheckSummary(active, mergeChecks.Count), DefaultBranches = defaultBranches,
+                IncompleteActiveRepos = incompleteActiveRepos.IsEmpty ? null : incompleteActiveRepos.ToArray(),
                 Completed = MergeCompleted(listed.Concat(moved), active),
                 CompletedWarnings = completedWarnings.Where(w => InRepoScope(w.Org, w.Project, w.Repo))
                     .OrderBy(w => w.Repo, StringComparer.OrdinalIgnoreCase)
@@ -253,7 +266,8 @@ public sealed partial class PrService
         catch (Exception ex)
         {
             Publish(new Snapshot { Prs = prev.Prs, LastRefresh = prev.LastRefresh, Error = ex.Message, Me = prev.Me, RepoErrors = prev.RepoErrors, MergeCheckStatus = prev.MergeCheckStatus, OrderRevision = prev.OrderRevision,
-                Completed = prev.Completed, CompletedWarnings = prev.CompletedWarnings, DefaultBranches = prev.DefaultBranches });
+                Completed = prev.Completed, CompletedWarnings = prev.CompletedWarnings, DefaultBranches = prev.DefaultBranches,
+                IncompleteActiveRepos = prev.IncompleteActiveRepos });
         }
         finally { _refreshGate.Release(); }
     }
@@ -366,7 +380,7 @@ public sealed partial class PrService
         Publish(new Snapshot { Prs = list, LastRefresh = current.LastRefresh, Refreshing = current.Refreshing, Error = current.Error,
             Me = current.Me, RepoErrors = current.RepoErrors, MergeCheckStatus = MergeCheckSummary(list, scheduledMergeChecks), OrderRevision = current.OrderRevision,
             Completed = completed,
-            CompletedWarnings = current.CompletedWarnings, DefaultBranches = current.DefaultBranches });
+            CompletedWarnings = current.CompletedWarnings, DefaultBranches = current.DefaultBranches, IncompleteActiveRepos = current.IncompleteActiveRepos });
     }
 
     static List<PrView> Sort(IEnumerable<PrView> prs) =>

@@ -166,6 +166,46 @@ internal static class MergeOrderTests
             Reject<InvalidDataException>(() => PrService.CheckMergeOrderRemote(mapping, "https://dev.azure.com.example.test/fixture/Sample/_git/shared-name", selection.Group));
             return Task.CompletedTask;
         });
+        await test("merge order checks original members without adding new PRs or mistaking failed reads for removals", () =>
+        {
+            var project = Guid.NewGuid().ToString();
+            var repo = Guid.NewGuid().ToString();
+            var other = Guid.NewGuid().ToString();
+            PrView Pr(int id, string name = "repo", string? repoId = null) => new()
+            {
+                Key = $"{repo}:{id}", Id = id, ProjectId = project, RepoId = repoId ?? repo, Org = "fixture", Project = "demo",
+                Repo = name, TargetRef = "refs/heads/main", SourceBranch = "change-" + id, Title = "Synthetic change",
+                Author = new("Fixture", null, null), Url = "", Lane = Lane.NeedsHuman, MergeOrderIteration = 1,
+                CurrentSourceCommit = new string('b', 40), MergeOrderSourceCommit = new string('b', 40),
+                CurrentTargetCommit = new string('a', 40),
+            };
+            var a = Pr(1); var b = Pr(2); var c = Pr(3);
+            var snapshot = new Snapshot { Prs = [a,b,c], DefaultBranches = new()
+                { ["fixture/demo/repo"] = a.TargetRef, ["fixture/demo/other"] = a.TargetRef } };
+            var request = new MergeOrderRequest(Guid.NewGuid(), "needsHuman", "all", "", "", [a.Key,b.Key,c.Key]);
+            var selection = PrService.SelectMergeOrder(snapshot, new(), request).Selection;
+            snapshot.Prs.AddRange([Pr(4), Pr(5, "other", other)]);
+            b.Lane = Lane.Blocked;
+            snapshot.Prs.Remove(c);
+            Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request));
+            var omitted = new HashSet<string>();
+            PrService.CheckMergeOrderMembers(snapshot, new(), request, selection, omitted);
+            Check(omitted.SetEquals([b.Key,c.Key]), "A moved or absent PR was not excluded from final checks");
+            void RejectSnapshot(Snapshot current) =>
+                Reject<InvalidOperationException>(() => PrService.CheckMergeOrderMembers(current, new(), request, selection, []));
+            RejectSnapshot(new Snapshot { Prs = snapshot.Prs, DefaultBranches = snapshot.DefaultBranches,
+                IncompleteActiveRepos = ["fixture/demo/repo"] });
+            b.Error = "Detail unavailable";
+            RejectSnapshot(snapshot);
+            b.Error = null;
+            a.CurrentSourceCommit = null;
+            RejectSnapshot(snapshot);
+            a.CurrentSourceCommit = new string('c', 40);
+            RejectSnapshot(snapshot);
+            snapshot.Prs[0] = Pr(1, repoId: other);
+            RejectSnapshot(snapshot);
+            return Task.CompletedTask;
+        });
         await test("merge order falls back and retries only from validated cumulative prefixes", async () =>
         {
             var calls = new List<string>();
@@ -938,13 +978,27 @@ internal static class MergeOrderTests
             var refs = await Fixture("show-ref");
 
             await git.InitAsync(ct);
-            var objects = Path.Combine(fixture, ".git", "objects");
-            foreach (var file in Directory.EnumerateFiles(objects, "*", SearchOption.AllDirectories))
+            const string remote = "https://dev.azure.com/offline/project/_git/fixture";
+            async Task<MergeOrderCommand> LocalFetch(ProcessStartInfo info, CancellationToken token)
             {
-                var dest = Path.Combine(isolated, "objects", Path.GetRelativePath(objects, file));
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.Copy(file, dest);
+                var url = info.ArgumentList.IndexOf("--") + 1;
+                Check(info.ArgumentList[url] == remote && info.Environment["GIT_ALLOW_PROTOCOL"] == "https", "Unexpected transport");
+                info.ArgumentList[url] = fixture;
+                info.Environment["GIT_ALLOW_PROTOCOL"] = "file";
+                info.Environment["GIT_CONFIG_COUNT"] = "0";
+                info.Environment["GIT_TRACE_PACKET"] = "1";
+                var result = await MergeOrderProcess.RunAsync(info, token);
+                if (info.ArgumentList.Last().StartsWith("+" + first, StringComparison.Ordinal))
+                    Check(result.Error.Contains("have " + baseline), "Source fetch did not advertise the pinned target");
+                return result;
             }
+            string[] pins = [baseline, first, new string('f', 40), stacked, conflicting, independent, sameTreeTarget, cgoCommit];
+            for (var i = 0; i < pins.Length; i++)
+                Check(await git.FetchAsync(remote, "offline", pins[i], i, ct, LocalFetch) == (i != 2),
+                    $"Unexpected fetch result for pin {i}");
+            var tips = await Isolated("for-each-ref", "--format=%(objectname)", "refs/adoprview");
+            Check(tips.Split('\n', StringSplitOptions.TrimEntries).ToHashSet().SetEquals(pins.Where((_, i) => i != 2)),
+                "A failed or later fetch displaced earlier negotiation tips");
             var squash = await git.MergeAsync(baseline, first, "squash", ct);
             Check(squash.Commit is not null, "First merge failed: " + squash.Status);
             var squashParents = (await git.RunAsync(["rev-list", "-1", "--parents", squash.Commit!], ct)).Text.Split(' ');
