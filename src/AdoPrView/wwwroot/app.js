@@ -304,6 +304,7 @@ function rowsInUse() {
 
 function flushRowUpdates() {
   if (rowsInUse() || crossRunOutputSelection()) return;
+  releaseMergeOrderHeight();
   if (S.pendingSnapshot) setSnapshot(S.pendingSnapshot);
   for (const key of [...S.runRelocations]) relocateRunGroup(key);
   // A relocation still queued here is held by a text selection; a full rebuild would detach it. The idle-aware rebuild

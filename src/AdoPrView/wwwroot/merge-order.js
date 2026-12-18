@@ -1,7 +1,7 @@
 'use strict';
 
 const mergeOrderRanks = new Map();
-const MO = { open: false, run: null, settling: false, result: null, outcome: '', message: '', ranksApplied: false };
+const MO = { open: false, run: null, settling: false, result: null, outcome: '', message: '', ranksApplied: false, heldBody: null };
 const MERGE_ORDER_LIMIT = 12;
 
 function mergeOrderLaneRows(snapshot = S.pendingSnapshot || S.snap) {
@@ -121,8 +121,20 @@ function invalidateMergeOrder(issue) {
   requestAnimationFrame(flushRowUpdates);
 }
 
+function releaseMergeOrderHeight() {
+  if (!MO.heldBody) return;
+  MO.heldBody.style.blockSize = '';
+  MO.heldBody = null;
+}
+
 function mergeOrderObserve(snapshot) {
   if (!MO.run) return;
+  // Update stale evidence immediately, but keep expanded details from moving a held row action.
+  if (!MO.heldBody && !$('#mergeOrderPanel').hidden && $('#mergeOrderReasons').open && rowsInUse()) {
+    const body = $('#mergeOrderPanel .body');
+    body.style.blockSize = `${body.getBoundingClientRect().height}px`;
+    MO.heldBody = body;
+  }
   const issue = mergeOrderFreshness(snapshot, MO.run);
   // An incomplete dashboard read is not proof of movement. Let native finish its own pin checks,
   // but do not publish or keep verified ranks while the current dashboard inputs are unknown.

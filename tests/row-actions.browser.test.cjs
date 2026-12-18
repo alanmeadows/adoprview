@@ -585,6 +585,21 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
       const publish = async (prs, extra={}) => {
         await evaluate(`setSnapshot(${JSON.stringify({...data,prs,...extra})})`); await frame();
       };
+      const publishOverAction = async prs => {
+        const {x,y} = await point(added.key, '[data-act="open"]');
+        await move(x,y);
+        const box = () => evaluate(`document.elementFromPoint(${x},${y})?.closest('[data-act="open"]')?.getBoundingClientRect().toJSON()`);
+        const height = () => evaluate(`document.querySelector('#mergeOrderPanel').getBoundingClientRect().height`);
+        const before = await box(), expanded = await height();
+        assert.ok(before);
+        await publish(prs);
+        assert.equal(await evaluate('!!S.pendingSnapshot'), true);
+        assert.deepEqual(await box(), before, 'Expanded details must not move the action under the pointer');
+        assert.equal(await evaluate(`document.elementFromPoint(${x},${y}).closest('.pr').dataset.key`), added.key);
+        await move(10,10); await frame();
+        assert.equal(await evaluate('S.pendingSnapshot'), null);
+        assert.ok(await height() < expanded, 'The card should resize after the pending rows flush');
+      };
       const text = id => evaluate(`document.querySelector('#mergeOrder${id}').textContent`);
       const start = () => clickControl('#mergeOrderToggle');
       await reset();
@@ -617,10 +632,10 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
         await clickControl('#mergeOrderReasons summary');
         assert.match(await text('ReasonList'), /!3 .*Suggested #1.*Original run:.*!1 .*Suggested #2/);
         assert.doesNotMatch(await text('ReasonList'), /![24]/);
-        await publish([a,added]);
+        await publishOverAction([a,added]);
         assert.deepEqual(await mergeRows(), [[a.key,'Suggested #1'],[added.key,'']]);
         assert.doesNotMatch(await text('ReasonList'), /![234]/);
-        await publish([added]);
+        await publishOverAction([added]);
         assert.deepEqual(await mergeRows(), [[added.key,'']]);
         assert.match(await text('Status'), /None of the original PRs/);
         assert.equal(await evaluate(`document.querySelector('#mergeOrderReasons').hidden`), true);
@@ -631,7 +646,8 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
         assert.deepEqual(await mergeRows(), [[c.key,'Suggested #1'],[a.key,'Suggested #2'],[b.key,'']]);
         await publish([a,b,c,added]);
         assert.doesNotMatch(await text('ReasonList'), /![24]/, 'Native closure takes precedence over an older dashboard');
-        await publish([{...a,currentSourceCommit:'e'.repeat(40)},b,c]);
+        await clickControl('#mergeOrderReasons summary');
+        await publishOverAction([{...a,currentSourceCommit:'e'.repeat(40)},b,c,added]);
         assert.match(await text('Status'), /source commit for !1 changed/);
 
         for (const [prs,extra] of [
