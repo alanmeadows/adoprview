@@ -2236,6 +2236,9 @@ function renderDrawer() {
     </div>
     <div class="section">
       <h4>Analyze merge order</h4>
+      <div class="field"><label for="mergeOrderRunSize">PRs per analysis</label>
+        <input type="number" id="mergeOrderRunSize" min="1" step="1" value="${st.mergeOrderRunSize ?? 12}" aria-describedby="mergeOrderRunSizeHelp" required /></div>
+      <p class="help" id="mergeOrderRunSizeHelp">Analyze the first eligible PRs in the order shown in Needs Human (default 12). The rest stay visible and unranked. Larger runs can take longer.</p>
       <div class="field"><label for="mergeOrderFallbackStrategy">When Azure DevOps has no merge strategy</label>
         <select id="mergeOrderFallbackStrategy">
           <option value="squash" ${st.mergeOrderFallbackStrategy !== 'noFastForward' ? 'selected' : ''}>Assume squash</option>
@@ -2401,6 +2404,9 @@ async function onDrawerAction(act, el) {
         const completedHistoryLimit = Number(historyLimitInput);
         if (!historyLimitInput.trim() || !Number.isInteger(completedHistoryLimit) || completedHistoryLimit < 0 || completedHistoryLimit > 2147483647)
           throw new Error('Completed PRs per repository must be a non-negative whole number (0 for unlimited).');
+        const mergeOrderRunSize = Number($('#mergeOrderRunSize').value);
+        if (!Number.isInteger(mergeOrderRunSize) || mergeOrderRunSize < 1 || mergeOrderRunSize > 2147483647)
+          throw new Error('PRs per analysis must be a positive whole number up to 2147483647.');
         const mergeOrderGoTimeoutMinutes = Number($('#mergeOrderGoTimeoutMinutes').value);
         if (!Number.isInteger(mergeOrderGoTimeoutMinutes) || mergeOrderGoTimeoutMinutes < 1 || mergeOrderGoTimeoutMinutes > 60)
           throw new Error('Go validation timeout must be a whole number from 1 to 60 minutes per step.');
@@ -2421,6 +2427,7 @@ async function onDrawerAction(act, el) {
           nativeRepoDirectories: checkoutMappings('native'),
           fixBackend: $('#fixBackend').value,
           mergeOrderAllowValidation: $('#mergeOrderAllowValidation').checked,
+          mergeOrderRunSize,
           mergeOrderGoTimeoutMinutes,
           mergeOrderFallbackStrategy: $('#mergeOrderFallbackStrategy').value,
           wslDistro: $('#wslDistro').value,

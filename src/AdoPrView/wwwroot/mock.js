@@ -143,7 +143,7 @@ Fixes AB#1234`;
     reviewBot: { name: 'Review Bot', authorId: '00000000-0000-4000-8000-0000000000b0', organization: org },
     hidden: ['sample-deploy-id:1001'],
     refreshSeconds: 120, mergeCheckMinutes: 10, completedHistoryLimit: 100, notifications: true, sound: true, ignoreDrafts: false,
-    mergeOrderAllowValidation: false, mergeOrderFallbackStrategy: 'squash', mergeOrderGoTimeoutMinutes: 15,
+    mergeOrderAllowValidation: false, mergeOrderFallbackStrategy: 'squash', mergeOrderRunSize: 12, mergeOrderGoTimeoutMinutes: 15,
     autoComplete: { mergeStrategy: 'squash', deleteSourceBranch: true, transitionWorkItems: true },
     triageInstructions: null,
     fixBackend: 'windows-native', nativeRepoDirectories: {},

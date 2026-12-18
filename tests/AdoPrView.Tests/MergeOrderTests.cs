@@ -114,6 +114,31 @@ internal static class MergeOrderTests
                 }), (_, _, _) => Task.FromResult(proposal), (_, _, _) => { }, _ => { }, default);
             Check(checks == 24, $"Expected exactly 24 cumulative Go checks under retry pressure, saw {checks}");
         });
+        await test("merge order completes long clean sequences and bounds proposals and retries", async () =>
+        {
+            var candidates = Enumerable.Range(1, 48).Select(i =>
+                new MergeOrderCandidate($"p{i}", $"key:{i}", $"H{i}", "root", "squash", true)).ToArray();
+            var rows = new Dictionary<string, MergeOrderRow>();
+            var trials = 0;
+            var git = new TrialGit((tip, head) => new(tip + "/" + head, "merged"),
+                (before, after) => before == "H48" && after == "H1");
+            var result = await MergeOrderService.PlanAndTrialAsync("root", candidates, rows, git,
+                new TrialValidator(_ => new("passed", "")), (_, _, _) => throw new Exception("Unexpected proposal"),
+                (_, _, n) => trials = n, _ => { }, default);
+            Check(result.Planner == "fallback" && result.PlannerReason?.Contains("PR pairs") == true &&
+                result.Order.SequenceEqual(candidates.Skip(1).Append(candidates[0]).Select(c => c.Key)) &&
+                trials == 48 && rows.Values.All(row => row.Status == "passed"),
+                "Large local plan lost a clean step, ignored ancestry or requested an oversized proposal");
+
+            rows.Clear();
+            var subset = candidates.Take(14).ToArray();
+            result = await MergeOrderService.PlanAndTrialAsync("root", subset, rows, git,
+                new TrialValidator(commit => commit.EndsWith("/H1") || commit.EndsWith("/H2")
+                    ? new("checkFailed", "fixture") : new("passed", "")),
+                (ids, _, _) => Task.FromResult(System.Text.Json.JsonSerializer.Serialize(new { order = ids })),
+                (_, _, n) => trials = n, _ => { }, default);
+            Check(result.Planner == "copilot" && trials == 28, "14 PRs did not receive a bounded, scaled retry budget");
+        });
         await test("merge order compares target and prefix conflicts without eliminating a viable later merge", async () =>
         {
             MergeOrderCandidate[] candidates = [new("p1", "a", "A", "root", "squash", true),
@@ -164,6 +189,38 @@ internal static class MergeOrderTests
             Check(url == "https://dev.azure.com/fixture/Sample/_git/shared-name", "Did not strip ADO's username");
             Reject<InvalidDataException>(() => PrService.CheckMergeOrderRemote(mapping, "https://dev.azure.com/fixture/Sample/_git/someone-else", selection.Group));
             Reject<InvalidDataException>(() => PrService.CheckMergeOrderRemote(mapping, "https://dev.azure.com.example.test/fixture/Sample/_git/shared-name", selection.Group));
+            return Task.CompletedTask;
+        });
+        await test("merge order validates a full run of eligible keys in displayed order, not native order", () =>
+        {
+            var project = Guid.NewGuid().ToString();
+            var repo = Guid.NewGuid().ToString();
+            PrView Pr(int id, bool draft = false, string? repoId = null) => new()
+            {
+                Key = $"{repoId ?? repo}:{id}", Id = id, ProjectId = project, RepoId = repoId ?? repo, Org = "fixture", Project = "demo",
+                Repo = "repo", TargetRef = "refs/heads/trunk", Title = "Synthetic change",
+                Author = new("Fixture", null, null), Url = "", Lane = Lane.NeedsHuman, IsDraft = draft,
+            };
+            var snapshot = new Snapshot { Prs = Enumerable.Range(1, 14).Select(i => Pr(i)).ToList(),
+                DefaultBranches = new() { ["fixture/demo/repo"] = "refs/heads/trunk" } };
+            var keys = snapshot.Prs.AsEnumerable().Reverse().Select(pr => pr.Key).ToArray();
+            snapshot.Prs.Insert(1, Pr(15, draft: true));
+            var request = new MergeOrderRequest(Guid.NewGuid(), "needsHuman", "all", "", "", keys[..12]);
+            var (selection, prs) = PrService.SelectMergeOrder(snapshot, new(), request);
+            Check(selection.Members.Select(m => m.Key).SequenceEqual(request.Keys) && prs.Select(p => p.Key).SequenceEqual(request.Keys),
+                "Native selection or pinning reordered the visible prefix");
+            foreach (string[] invalid in new[] { keys[..11], keys[..13], keys, [.. keys[..11], keys[0]],
+                [.. keys[..11], Pr(15).Key], [.. keys[..11], Pr(16).Key] })
+                Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request with { Keys = invalid }));
+            foreach (var size in new[] { 14, int.MaxValue })
+            {
+                var settings = new AppSettings { MergeOrderRunSize = size };
+                Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, settings, request));
+                var all = PrService.SelectMergeOrder(snapshot, settings, request with { Keys = keys });
+                Check(all.Prs.Select(p => p.Key).SequenceEqual(keys), "Did not select all eligible PRs at the larger setting");
+            }
+            snapshot.Prs.Add(Pr(16, repoId: Guid.NewGuid().ToString()));
+            Reject<InvalidOperationException>(() => PrService.SelectMergeOrder(snapshot, new(), request));
             return Task.CompletedTask;
         });
         await test("merge order checks original members without adding new PRs or mistaking failed reads for removals", () =>

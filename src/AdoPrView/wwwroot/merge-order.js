@@ -2,7 +2,7 @@
 
 const mergeOrderRanks = new Map();
 const MO = { open: false, run: null, settling: false, result: null, outcome: '', message: '', ranksApplied: false, heldBody: null };
-const MERGE_ORDER_LIMIT = 12;
+function mergeOrderRunSize() { return S.settings?.mergeOrderRunSize ?? 12; }
 
 function mergeOrderLaneRows(snapshot = S.pendingSnapshot || S.snap) {
   return S.scope === 'drafts' ? [] : baseVisible(snapshot).filter(p => p.lane === 'needsHuman');
@@ -35,7 +35,7 @@ function mergeOrderFilter() {
   const s = S.settings;
   // The analysis always uses Needs Human membership, independently of the lane being viewed.
   return JSON.stringify([S.scope, S.q, S.repo, s?.mergeOrderAllowValidation, s?.mergeOrderFallbackStrategy,
-    s?.mergeOrderGoTimeoutMinutes, s?.fixBackend, s?.fixBackend === 'wsl' ? s.wslDistro : null]);
+    mergeOrderRunSize(), s?.mergeOrderGoTimeoutMinutes, s?.fixBackend, s?.fixBackend === 'wsl' ? s.wslDistro : null]);
 }
 function mergeOrderMember(p) {
   return {
@@ -245,9 +245,11 @@ function mergeOrderScopeLabel({ rows, selected, eligible, groups }) {
   const run = MO.run;
   if (run) {
     const omitted = run.members.size - run.included.size;
-    const added = eligible.reduce((sum, [, group]) => sum + group.prs.filter(p => !run.members.has(p.key)).length, 0);
-    if (omitted || added)
-      return [`${run.label} → ${run.target.slice('refs/heads/'.length)}`, `${run.included.size} of ${run.members.size} original PRs remain`,
+    const added = eligible.reduce((sum, [, group]) => sum + group.prs.filter(p => !run.members.has(p.key) && !run.overflow.has(p.key)).length, 0);
+    if (run.overflow.size || omitted || added)
+      return [`${run.label} → ${run.target.slice('refs/heads/'.length)}`,
+        run.overflow.size && `First ${run.members.size} of ${run.members.size + run.overflow.size} eligible at start · ${run.overflow.size} outside run`,
+        (omitted || added) && `${run.included.size} of ${run.members.size} original PRs remain`,
         omitted && `${omitted} omitted`, added && `${added} new, not analyzed`].filter(Boolean).join(' · ');
   }
   if (!selected) return `${rows.length} Needs Human across ${groups.size} repositories · ${eligible.length} repositories with eligible PRs`;
@@ -274,6 +276,7 @@ function renderMergeOrder(snapshot = S.pendingSnapshot || S.snap) {
   close.disabled = MO.settling;
   const scope = mergeOrderScope(snapshot);
   $('#mergeOrderScope').textContent = mergeOrderScopeLabel(scope);
+  $('#mergeOrderSettings').hidden = !MO.run?.overflow.size;
   const status = $('#mergeOrderMessage');
   const receipt = !mergeOrderRanks.size ? '' : MO.result.shortened
     ? (MO.ranksApplied ? 'Showing suggested order. ' : 'Suggested order, waiting to update the table. ')
@@ -316,7 +319,6 @@ function mergeOrderBlocker({ rows, selected, eligible }) {
   if (rows.length && (!selected || !selected.target) && eligible.length === 0)
     return 'No eligible PRs with a verified default branch. Refresh Needs Human or check the repository in Azure DevOps.';
   if (!selected?.prs.length) return 'No eligible Needs Human PRs target the repository’s default branch.';
-  if (selected.prs.length > MERGE_ORDER_LIMIT) return `Narrow the filters to at most ${MERGE_ORDER_LIMIT} eligible PRs.`;
   return '';
 }
 
@@ -383,14 +385,21 @@ async function startMergeOrder() {
   MO.open = true;
   const snapshot = S.pendingSnapshot || S.snap;
   const scope = mergeOrderScope(snapshot);
+  // Freeze the displayed order before clearing ranks. Pending refreshes can change eligibility
+  // while the table is held; newly eligible rows not yet rendered follow the displayed rows.
+  const displayed = new Map([...document.querySelectorAll('#rows > .pr')].map((el, i) => [el.dataset.key, i]));
+  const eligible = scope.selected?.prs ?? [];
+  eligible.sort((a, b) => (displayed.get(a.key) ?? displayed.size) - (displayed.get(b.key) ?? displayed.size));
+  const limit = mergeOrderRunSize();
   const ranked = mergeOrderRanks.size > 0;
   clearMergeOrder();
   if (ranked) renderRows(true);
   if (mergeOrderBlocker(scope)) { $('#mergeOrderClear').focus(); return; }
   const group = scope.selected;
-  const members = new Map(group.prs.map(p => [p.key, mergeOrderMember(p)]));
+  const members = new Map(eligible.slice(0, limit).map(p => [p.key, mergeOrderMember(p)]));
   const run = { id: crypto.randomUUID(), filter: mergeOrderFilter(), repo: group.repo, target: group.target,
     identity: members.values().next().value, base: [...members.values()].find(member => member.base)?.base,
+    overflow: new Set(eligible.slice(limit).map(p => p.key)),
     label: group.label, members, included: new Set(members.keys()), running: true };
   run.targetRead = { sequence: mergeOrderRefRead(snapshot, run, run.target).sequence, head: null };
   for (const member of members.values()) {
@@ -403,7 +412,7 @@ async function startMergeOrder() {
   $('#mergeOrderStop').focus();
   try {
     const result = await rpc('analyzeMergeOrder', {
-      runId: run.id, lane: S.lane, scope: S.scope, query: S.q, repo: S.repo, keys: group.prs.map(p => p.key),
+      runId: run.id, lane: S.lane, scope: S.scope, query: S.q, repo: S.repo, keys: [...members.keys()],
     });
     if (MO.run !== run || result.runId !== run.id) return;
     run.running = false;
@@ -441,6 +450,10 @@ async function startMergeOrder() {
 function wireMergeOrder() {
   const toggle = $('#mergeOrderToggle');
   toggle.addEventListener('click', () => void startMergeOrder());
+  $('#mergeOrderSettings').addEventListener('click', () => {
+    void openDrawer();
+    $('#mergeOrderRunSize').focus();
+  });
   $('#mergeOrderStop').addEventListener('click', () => {
     if (S.lane === 'needsHuman' && MO.run?.running) clearMergeOrder('No ranks applied.', 'Cancelled');
   });

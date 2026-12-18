@@ -64,7 +64,9 @@ Needs Human highlights available human work; it is not a guarantee that the
 merge preview is current or complete, or that every policy is known or green.
 
 In **Needs Human**, choose **Analyze merge order** to simulate an order for
-visible PRs targeting one repository's default branch. The app distinguishes
+the first eligible PRs targeting one repository's default branch. The default
+is 12 per run. Change **PRs per analysis** in **Settings > Analyze merge order**
+to include more without hiding any PRs. The app distinguishes
 Go-vetted steps from **Git only** steps when Go is unavailable, without changing
 anything in Azure DevOps.
 See [Merge-order analysis](docs/usage.md#merge-order-analysis) for the one-time
