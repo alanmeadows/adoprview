@@ -476,6 +476,79 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
       }
     });
 
+    await t.test('Needs Human merge order freezes the first eligible rows in displayed order and lets Settings include all 14', async () => {
+      const { data } = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
+      const sample = data.prs[0];
+      const pr = id => ({ ...sample, id, key:`${sample.repoId}:${id}`, sourceBranch:`change-${id}`, isMine:true });
+      const eligible = [9,14,3,10,1,6,13,7,4,5,12,8,11,2].map(pr);
+      const keys = eligible.map(p => p.key);
+      const prs = [...eligible];
+      prs.splice(1, 0, {...pr(15),isDraft:true}, {...pr(16),targetRef:'refs/heads/next'}, {...pr(17),lane:'waiting'});
+      const publish = async (prs, orderRevision = 1) => {
+        await evaluate(`setSnapshot(${JSON.stringify({...data,prs,orderRevision})})`); await frame();
+      };
+      const scope = () => evaluate(`document.querySelector('#mergeOrderScope').textContent`);
+      const start = async () => {
+        await clickControl('#mergeOrderToggle');
+        return evaluate('window.sizeRequest.keys');
+      };
+      await reset();
+      try {
+        await evaluate(`{
+          window.sizeSettings=S.settings;window.sizeRpc=window.MockHost.rpc;
+          window.MockHost.rpc=(method,p)=>{
+            if(method==='saveSettings')return Promise.resolve(p.settings);
+            if(method!=='analyzeMergeOrder')return window.sizeRpc(method,p);
+            window.sizeRequest=p;
+            return new Promise(resolve=>window.sizeFinish=()=>resolve({runId:p.runId,status:'complete',
+              base:'a'.repeat(40),order:[...p.keys].reverse(),rows:p.keys.map(key=>({key,status:'passed',detail:'Verified'}))}));
+          };
+          S.settings={...S.settings,mergeOrderAllowValidation:true,hidden:[],ignoreDrafts:false,fixBackend:'windows-native'};
+          delete S.settings.mergeOrderRunSize;
+          S.scope='mine';
+        }`);
+        await publish(prs);
+        await clickControl('[data-lane="needsHuman"]');
+        await publish([...prs].reverse());
+        assert.deepEqual((await mergeRows()).filter(([key]) => keys.includes(key)).map(([key]) => key), keys);
+        assert.deepEqual(await start(), keys.slice(0,12));
+        assert.match(await scope(), /First 12 of 14 eligible at start .* 2 outside run/);
+        assert.doesNotMatch(await scope(), /new|omitted/);
+        await evaluate(`mergeOrderProgress({runId:window.sizeRequest.runId,stage:'vet',simulated:2,total:window.sizeRequest.keys.length})`);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /step 3 of 12/);
+        const added = pr(18);
+        await publish([added, ...prs.filter(p=>p.key!==keys[0]).map(p=>p.key===keys[13]?{...p,currentSourceCommit:'d'.repeat(40)}:p)], 2);
+        await evaluate('window.sizeFinish()'); await frame();
+        assert.match(await scope(), /2 outside run .* 11 of 12 original PRs remain .* 1 omitted .* 1 new, not analyzed/);
+        const shown = await mergeRows();
+        assert.deepEqual(shown.slice(0,11), keys.slice(1,12).reverse().map((key,i)=>[key,`Suggested #${i+1}`]));
+        assert.deepEqual(shown.slice(11).filter(([key])=>keys.includes(key)||key===added.key),
+          [[added.key,''],[keys[12],''],[keys[13],'']]);
+        assert.equal(await evaluate(`document.querySelectorAll('#mergeOrderReasonList li').length`), 11);
+        assert.deepEqual(await start(), [...keys.slice(1,12).reverse(), added.key], 'Rerun must use the ranked table, not the snapshot');
+        await evaluate('window.sizeFinish()'); await frame();
+        await clickControl('#mergeOrderSettings');
+        assert.equal(await evaluate('document.activeElement.id'), 'mergeOrderRunSize');
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderRunSize').value`), '12');
+        await evaluate(`document.querySelector('#mergeOrderRunSize').value='14'`);
+        await clickControl('[data-dact="save"]');
+        assert.equal(await evaluate('S.settings.mergeOrderRunSize'), 14);
+        assert.equal(await evaluate('mergeOrderRanks.size'), 0);
+        await clickControl('#closeDrawer');
+        await publish(prs, 3);
+        assert.deepEqual(await start(), keys);
+        await evaluate('window.sizeFinish()'); await frame();
+        assert.equal(await evaluate(`document.querySelector('#mergeOrderSettings').hidden`), true);
+        assert.equal(await evaluate(`document.querySelectorAll('#mergeOrderReasonList li').length`), 14);
+        assert.match(await evaluate(`document.querySelector('#mergeOrderStatus').textContent`), /14 of 14 verified/);
+        assert.deepEqual(await evaluate('S.settings.hidden'), []);
+      } finally {
+        await evaluate(`if(S.drawer)closeDrawer();window.sizeFinish?.();clearMergeOrder();MO.open=false;
+          S.settings=window.sizeSettings;window.MockHost.rpc=window.sizeRpc;`);
+        await reset();
+      }
+    });
+
     await t.test('Needs Human merge order follows one run across lanes and contains details and cleanup', async () => {
       const { data } = JSON.parse(await readFile(path.join(__dirname, 'AdoPrView.Tests', 'Fixtures', 'merge-order-snapshot.json'), 'utf8'));
       const [first, second] = data.prs.map(p => p.key);
@@ -977,8 +1050,10 @@ test('real row hit testing and action identity across refreshes', { timeout: 120
         assert.equal(await evaluate(`document.querySelector('[data-lane="needsHuman"] .n').textContent`), '4');
 
         const start = async () => {
+          const displayed = (await rows()).map(([key]) => key).filter(key => ['fixture:1', 'fixture:2'].includes(key));
+          assert.equal(displayed.length, 2);
           await clickControl('#mergeOrderToggle');
-          assert.deepEqual(await evaluate('window.mergeRequest.keys'), ['fixture:1', 'fixture:2']);
+          assert.deepEqual(await evaluate('window.mergeRequest.keys'), displayed);
           assert.deepEqual(await evaluate('Object.keys(window.mergeRequest).sort()'), ['keys', 'lane', 'query', 'repo', 'runId', 'scope']);
         };
         await evaluate(`S.settings.mergeOrderAllowValidation=false`);

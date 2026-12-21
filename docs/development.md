@@ -215,19 +215,26 @@ Stacked-source browser regressions also refresh a non-default-target PR to obser
 a ranked PR's source branch. They cover completed and in-flight analysis, cached
 and older reads, matching heads, unrelated identities, and fork-name collisions.
 Lane-switch tests hold synthetic replies through navigation and cancellation.
-Selection must match the whole eligible group at launch. Final checks only
-consider original members, and the browser filters those results again on
+At launch the dashboard takes the first `mergeOrderRunSize` eligible rows
+(default 12) in displayed order, before clearing prior ranks. Native code
+checks the full group for a single repository and default target, and requires
+distinct eligible keys numbering exactly the smaller of the configured size
+and eligible count. Native snapshot order can differ from the stable table.
+Final checks only consider original members, and the browser filters those results again on
 each snapshot. A missing PR from a failed or capped active list is not a
 confirmed removal. Dropping a ranked step makes the rest suggestions, not
-a verified shorter sequence.
+a verified shorter sequence. The cumulative trial budget is twice the candidate
+count, with a minimum of 24. Planning time scales with pairwise work. Above
+512 pairs the planner skips the model proposal, not the local checks.
 The cumulative Git test substitutes a local fixture for HTTPS and checks that
 Git advertises the pinned target on the next fetch. Analysis retains these
 refs only in its disposable repository, separate from dashboard merge checks.
 
 ```powershell
-$env:ADOPRVIEW_TEST_FILTER = 'merge order bridge snapshot|merge order simulates cumulative Git|merge order checks original members|merge order reads fresh iteration|merge order distinguishes a failed active list'
+$env:ADOPRVIEW_TEST_FILTER = 'merge order'
 dotnet run --project tests\AdoPrView.Tests -c Release
 Remove-Item Env:\ADOPRVIEW_TEST_FILTER
+node --test --test-name-pattern='merge order' tests\approval-ui.test.cjs
 $env:ROW_TEST_FILTER = 'Needs Human merge order'
 node --test --test-name-pattern='real row hit testing' tests\row-actions.browser.test.cjs
 Remove-Item Env:\ROW_TEST_FILTER

@@ -21,9 +21,9 @@ public sealed partial class PrService
     {
         if (request.RunId == Guid.Empty || request.Lane != "needsHuman" || request.Scope is not ("all" or "mine" or "watched") ||
             request.Query is null or { Length: > 512 } || request.Repo is null or { Length: > 256 } ||
-            request.Keys is not { Length: > 0 and <= MergeOrderService.MaxCandidates } ||
+            request.Keys is not { Length: > 0 } || request.Keys.Length > settings.MergeOrderRunSize ||
             request.Keys.Any(k => string.IsNullOrEmpty(k) || k.Length > 80))
-            throw new InvalidOperationException($"Select up to {MergeOrderService.MaxCandidates} eligible PRs from one target in Needs Human. Narrow the filters if needed.");
+            throw new InvalidOperationException("Invalid Needs Human selection. Check Settings > Analyze merge order and retry.");
         if (snapshot.Error is not null) throw new InvalidOperationException("Refresh Needs Human before analyzing merge order.");
         var visible = MergeOrderView(snapshot, settings, request)
             .Select(p => (Pr: p, Group: Group(p, snapshot.DefaultBranches)))
@@ -33,9 +33,12 @@ public sealed partial class PrService
             throw new InvalidOperationException("The selected PR is no longer eligible or its repository's default branch could not be verified. Refresh and retry.");
         if (visible.Any(p => p.Group != group))
             throw new InvalidOperationException("Select one repository in the dashboard repository filter.");
-        var prs = visible.Select(p => p.Pr).OrderBy(p => p.Key, StringComparer.Ordinal).ToArray();
-        if (!prs.Select(p => p.Key).SequenceEqual(request.Keys.Order(StringComparer.Ordinal)))
+        // The dashboard owns stable row order and prior ranks. Trust only the order, not eligibility or run size.
+        var eligible = visible.ToDictionary(p => p.Pr.Key, p => p.Pr, StringComparer.Ordinal);
+        if (request.Keys.Length != Math.Min(settings.MergeOrderRunSize, eligible.Count) ||
+            request.Keys.Distinct(StringComparer.Ordinal).Count() != request.Keys.Length || !request.Keys.All(eligible.ContainsKey))
             throw new InvalidOperationException("The visible Needs Human group changed. Refresh and retry.");
+        var prs = request.Keys.Select(key => eligible[key]).ToArray();
         return (new(group, RepoRef.KeyFor(first.Pr.Org, first.Pr.Project, first.Pr.Repo), prs.Select(MergeOrderMemberFor).ToArray()), prs);
     }
 

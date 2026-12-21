@@ -202,12 +202,13 @@ requirement and no warnings or waits are invented.
 ## Merge-order analysis
 
 1. In **Settings > Analyze merge order**, enable **Run Go vet on the configured
-   host** and save. Set **Go validation timeout** to 1–60 whole minutes (default
-   15). The target baseline and each cumulative tree get a fresh limit, shared
+   host**. Set **PRs per analysis** to a positive whole number (default 12).
+   Larger runs can take longer. Set **Go validation timeout** to 1–60 whole
+   minutes (default 15). The target baseline and each cumulative tree get a fresh limit, shared
    across export and all modules in that tree. The limit applies on Windows
    and WSL, not to the entire analysis. Choose squash (the default) or
    no-fast-forward for PRs that have no strategy set in Azure DevOps. Forks
-   and unsupported strategies are not verified.
+   and unsupported strategies are not verified. Save your settings.
 2. Select **Needs Human**, then click **Analyze merge order**. If multiple
    repositories have eligible PRs, use the dashboard repository filter and
    click again. The app uses Azure DevOps' configured default branch, not a
@@ -215,8 +216,13 @@ requirement and no warnings or waits are invented.
 3. The lane count can be higher than the eligible count: it includes other
    repositories, PRs targeting non-default branches, and visible skipped
    rows such as drafts. Rows from other lanes don't count. If the
-   default branch isn't known, refresh or check it in Azure DevOps. Narrow the
-   filters if more than 12 PRs are eligible.
+   default branch isn't known, refresh or check it in Azure DevOps.
+
+The app takes the first eligible PRs in the order shown, including any ranks
+from a previous run. For example, with 14 eligible PRs and the default setting,
+the first 12 are selected. The other two stay visible and unranked. To check
+all 14, choose **Run size settings** on the card, set **PRs per analysis**
+to 14, save and run again. You don't need to hide PRs or change filters.
 
 The **Merge order** card shows when Git is fetching the pinned target, then
 which PR source it is fetching and how many there are. Each fetch can reuse
@@ -225,8 +231,9 @@ stopping the analysis. Return to **Needs Human** to see progress, the result
 and **Step details**, or the reason the result went stale. Only **Needs Human**
 shows ranks and changes row order.
 
-Each run covers only the PRs that were eligible when you started it. New
-PRs stay unranked, even if another repository becomes eligible. If a PR
+Each run covers only the PRs selected at the start. The card counts PRs
+outside the run separately from new arrivals. Neither fills a vacated step,
+even if another repository becomes eligible. If a selected PR
 leaves **Needs Human** or closes, it drops out of the steps and the remaining
 PRs keep their relative order. If a ranked step drops out, **Suggested #N**
 means the shorter sequence was **not** revalidated. The step details refer
@@ -268,8 +275,9 @@ read isn't proof that a PR closed. Refresh **Needs Human** and select
 **Analyze merge order** again before merging the next PR.
 
 Copilot sees only opaque candidate IDs, shared-path counts, and ancestry
-relationships. A deterministic fallback is labeled with the reason when
-Copilot can't provide a usable proposal. This changes the order of attempts,
+relationships. If there are too many pairs to send to Copilot or it can't
+provide a usable proposal, the app uses local path overlap and ancestry
+instead and shows the reason. This changes the order of attempts,
 not which Git and Go checks run. The app never merges a PR or changes its policy
 state. The result is best-effort evidence for the pinned commits, not a
 guarantee of the optimal order or of Azure DevOps' merge engine or policies.

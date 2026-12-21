@@ -54,6 +54,7 @@ function setup(search = '?mock=1', native = false) {
   };
   hooks.S.settings = { repos: [{}], hidden: [], whitelist: [], autoComplete: { mergeStrategy: 'squash' }, refreshSeconds: 120, mergeCheckMinutes: 10 };
   elements.set('#completedHistoryLimit', { value: '100' });
+  elements.set('#mergeOrderRunSize', { value: '12' });
   elements.set('#mergeOrderGoTimeoutMinutes', { value: '15' });
   hooks.S.settings.videoSpeech = { voice: 'offline-voice' };
   hooks.S.snap = { prs: [pr], lastRefresh: new Date().toISOString(), approvalProvider: { name: 'Sample approval' } };
@@ -1931,6 +1932,25 @@ test('failed-build log tails with equal build and log ids stay separate per orga
     assert.equal(calls.at(-1)[1].text, `tail for ${p.key}`);
   }
   assert.equal(calls.filter(([m]) => m === 'logTail').length, 3);
+});
+
+test('merge order run size defaults to twelve and saves only positive whole numbers', async () => {
+  const { hooks, window, elements } = setup();
+  hooks.renderDrawer();
+  assert.match(elements.get('#drawerBody').innerHTML, /id="mergeOrderRunSize"[^>]+value="12"/);
+  const sizes = [];
+  window.MockHost.rpc = async (method, { settings }) => {
+    assert.equal(method, 'saveSettings');
+    sizes.push(settings.mergeOrderRunSize);
+    return settings;
+  };
+  for (const value of ['', '-1', '0', '1.5', '2147483648', '1', '14', '1250']) {
+    elements.get('#mergeOrderRunSize').value = value;
+    await hooks.onDrawerAction('save', {});
+  }
+  assert.deepEqual(sizes, [1, 14, 1250]);
+  hooks.renderDrawer();
+  assert.match(elements.get('#drawerBody').innerHTML, /id="mergeOrderRunSize"[^>]+value="1250"/);
 });
 
 test('merge order timeout renders the legacy default and saves only bounded whole minutes', async () => {

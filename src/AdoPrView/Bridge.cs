@@ -216,6 +216,8 @@ public sealed class Bridge(PrService prs, SettingsStore store, Func<string, Task
                     if (savesFallback) s.MergeOrderFallbackStrategy = incoming.MergeOrderFallbackStrategy;
                     if (form.Any(field => field.Key.Equals("mergeOrderAllowValidation", StringComparison.OrdinalIgnoreCase)))
                         s.MergeOrderAllowValidation = incoming.MergeOrderAllowValidation;
+                    if (form.Any(field => field.Key.Equals("mergeOrderRunSize", StringComparison.OrdinalIgnoreCase)))
+                        s.MergeOrderRunSize = incoming.MergeOrderRunSize;
                     if (form.Any(field => field.Key.Equals("mergeOrderGoTimeoutMinutes", StringComparison.OrdinalIgnoreCase)))
                         s.MergeOrderGoTimeoutMinutes = incoming.MergeOrderGoTimeoutMinutes;
                     if (p["settings"]!.AsObject().Any(field => field.Key.Equals("fixBackend", StringComparison.OrdinalIgnoreCase)))

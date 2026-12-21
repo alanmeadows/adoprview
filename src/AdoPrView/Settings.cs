@@ -95,6 +95,15 @@ public sealed class AppSettings
     public string FixBackend { get; set; } = "windows-native";
     public bool MergeOrderAllowValidation { get; set; }
     public string MergeOrderFallbackStrategy { get; set; } = "squash";
+    internal const int DefaultMergeOrderRunSize = 12;
+    int _mergeOrderRunSize = DefaultMergeOrderRunSize;
+    [JsonNumberHandling(JsonNumberHandling.Strict)]
+    public int MergeOrderRunSize
+    {
+        get => _mergeOrderRunSize;
+        set => _mergeOrderRunSize = value > 0 ? value
+            : throw new JsonException("PRs per merge-order analysis must be a positive whole number.");
+    }
     internal const int DefaultMergeOrderGoTimeoutMinutes = 15;
     int _mergeOrderGoTimeoutMinutes = DefaultMergeOrderGoTimeoutMinutes;
     [JsonNumberHandling(JsonNumberHandling.Strict)]

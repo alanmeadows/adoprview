@@ -76,8 +76,16 @@ internal sealed class MergeOrderModel : IAsyncDisposable
 
 internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic) : IAsyncDisposable
 {
-    internal const int MaxCandidates = 12;
-    const int MaxTrials = 24;
+    const int MaxModelHints = 512;
+
+    // Pinning and fetching grow with the selection; ancestry checks grow with pairs.
+    // CancelAfter accepts at most uint.MaxValue - 1 milliseconds.
+    static TimeSpan StageBudget(int minutes, int count, bool pairwise = false)
+    {
+        var scale = Math.Max(1, (double)count / AppSettings.DefaultMergeOrderRunSize);
+        return TimeSpan.FromMilliseconds(Math.Min(uint.MaxValue - 1, minutes * 60_000 * (pairwise ? scale * scale : scale)));
+    }
+
     readonly object _gate = new();
     readonly MergeOrderModel _model = new();
     CancellationTokenSource? _cancel;
@@ -116,7 +124,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         (string Backend, string? Distro) host, string fallback, int timeoutMinutes, Action<MergeOrderProgress> progress, CancellationToken cancel)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        deadline.CancelAfter(TimeSpan.FromMinutes(8));
+        deadline.CancelAfter(StageBudget(8, prsForRun.Length));
         var ct = deadline.Token;
         var rows = new Dictionary<string, MergeOrderRow>(StringComparer.Ordinal);
         var omitted = new HashSet<string>(StringComparer.Ordinal);
@@ -143,9 +151,9 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         {
             Progress("pinning");
             var adapters = new Dictionary<string, (PrView Pr, PinnedPr Pin)>(StringComparer.Ordinal);
-            foreach (var pr in prsForRun)
+            foreach (var (pr, member) in prsForRun.Zip(selection.Members))
             {
-                var member = selection.Members.Single(m => m.Key == pr.Key);
+                ct.ThrowIfCancellationRequested();
                 PinnedPr pin;
                 try { pin = await prs.ReadMergeOrderPinAsync(pr, ct); }
                 catch (PrNoLongerEligibleException) { omitted.Add(pr.Key); continue; }
@@ -211,7 +219,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
             order = outcome.Order;
             gitOnlyReason = outcome.GitOnlyReason;
             ct.ThrowIfCancellationRequested();
-            deadline.CancelAfter(TimeSpan.FromMinutes(2));
+            deadline.CancelAfter(StageBudget(2, prsForRun.Length));
             Progress("verifying", order.Count(key => rows[key].Status == "passed"), simulated: order.Length);
             try { await prs.VerifyMergeOrderDefaultBranchAsync(selection.Group, ct); }
             catch (Exception ex) when (IsPinFailure(ex))
@@ -319,39 +327,47 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         var order = new List<string>();
         var planner = "notRun";
         var trials = 0;
+        var maxTrials = Math.Min(int.MaxValue, 2L * Math.Max(AppSettings.DefaultMergeOrderRunSize, candidates.Length));
         string? plannerReason = null, gitOnlyReason = null;
         var goStarted = false;
         var targetTrials = new Dictionary<string, MergeOrderTrial>(StringComparer.Ordinal);
         using var planning = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        planning.CancelAfter(planningTimeout ?? TimeSpan.FromMinutes(2));
+        planning.CancelAfter(planningTimeout ?? StageBudget(2, candidates.Length, pairwise: true));
         var planToken = planning.Token;
         var goFailed = new HashSet<string>(rows.Values.Where(row => row.Status == "checkFailed").Select(row => row.Key), StringComparer.Ordinal);
         try
         {
             var dependencies = candidates.ToDictionary(c => c.Id, _ => new HashSet<string>(StringComparer.Ordinal), StringComparer.Ordinal);
-            var hints = new List<MergeOrderHint>();
             var paths = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
             var tip = @base;
             foreach (var c in candidates)
             {
+                planToken.ThrowIfCancellationRequested();
                 if (await git.IsAncestorAsync(c.Head, @base, planToken))
                     rows[c.Key] = new(c.Key, "alreadyIncluded", "The pinned source is already in the target.", c.Strategy, c.Assumed);
-                paths[c.Id] = await git.ChangedPathsAsync(c.Common, c.Head, planToken);
+                if (!rows.ContainsKey(c.Key)) paths[c.Id] = await git.ChangedPathsAsync(c.Common, c.Head, planToken);
             }
+            var remaining = candidates.Where(c => !rows.ContainsKey(c.Key)).ToList();
+            if (remaining.Count == 0) return new(planner, [], null, null, false);
+            // Keep the deterministic overlap scores even when a full pair list would be too large for Copilot.
+            var overlap = remaining.ToDictionary(c => c.Id, _ => 0L, StringComparer.Ordinal);
+            var useModel = (long)remaining.Count * (remaining.Count - 1) / 2 <= MaxModelHints;
+            var hints = new List<MergeOrderHint>();
             for (var i = 0; i < candidates.Length; i++)
             for (var j = i + 1; j < candidates.Length; j++)
             {
+                planToken.ThrowIfCancellationRequested();
                 var (a, b) = (candidates[i], candidates[j]);
                 var aFirst = a.Head != b.Head && await git.IsAncestorAsync(a.Head, b.Head, planToken);
                 var bFirst = a.Head != b.Head && !aFirst && await git.IsAncestorAsync(b.Head, a.Head, planToken);
                 if (aFirst && rows.GetValueOrDefault(a.Key)?.Status != "alreadyIncluded") dependencies[b.Id].Add(a.Id);
                 if (bFirst && rows.GetValueOrDefault(b.Key)?.Status != "alreadyIncluded") dependencies[a.Id].Add(b.Id);
-                var shared = paths[a.Id].Count <= paths[b.Id].Count
-                    ? paths[a.Id].Count(paths[b.Id].Contains) : paths[b.Id].Count(paths[a.Id].Contains);
-                hints.Add(new(a.Id, b.Id, shared, aFirst, bFirst));
+                if (!paths.TryGetValue(a.Id, out var left) || !paths.TryGetValue(b.Id, out var right)) continue;
+                var shared = left.Count <= right.Count ? left.Count(right.Contains) : right.Count(left.Contains);
+                overlap[a.Id] += shared;
+                overlap[b.Id] += shared;
+                if (useModel) hints.Add(new(a.Id, b.Id, shared, aFirst, bFirst));
             }
-            var remaining = candidates.Where(c => !rows.ContainsKey(c.Key)).ToList();
-            if (remaining.Count == 0) return new(planner, [], null, null, false);
             planning.CancelAfter(Timeout.InfiniteTimeSpan);
             planToken.ThrowIfCancellationRequested();
             // Only independent roots can start the order. Reuse these trials until the tip actually advances.
@@ -363,23 +379,23 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
                 targetTrials[c.Key] = trial;
                 if (trial.Commit is null) rows[c.Key] = Unranked(c, trial, 0);
             }
-            var ids = remaining.Select(c => c.Id).ToArray();
-            var idSet = ids.ToHashSet(StringComparer.Ordinal);
-            var usableHints = hints.Where(h => idSet.Contains(h.First) && idSet.Contains(h.Second)).ToArray();
             string[]? proposal = null;
             if (targetTrials.Values.Any(t => t.Commit is not null))
             {
-                onStage?.Invoke("proposing");
-                (proposal, plannerReason) = await ProposeAsync(ids, usableHints, propose, diagnostic, ct);
+                if (useModel)
+                {
+                    onStage?.Invoke("proposing");
+                    (proposal, plannerReason) = await ProposeAsync(remaining.Select(c => c.Id).ToArray(), [.. hints], propose, diagnostic, ct);
+                }
+                else plannerReason = "Too many PR pairs for a Copilot proposal. Using local path overlap and ancestry.";
                 planner = proposal is null ? "fallback" : "copilot";
             }
-            var preference = proposal ?? [.. remaining.OrderBy(c => usableHints.Where(h => h.First == c.Id || h.Second == c.Id)
-                .Sum(h => h.SharedPaths)).Select(c => c.Id)];
-            remaining = [.. remaining.OrderBy(c => Array.IndexOf(preference, c.Id))];
+            remaining = proposal is null ? [.. remaining.OrderBy(c => overlap[c.Id])]
+                : [.. remaining.OrderBy(c => Array.IndexOf(proposal, c.Id))];
             var included = new HashSet<string>(StringComparer.Ordinal);
             var attemptsOnTip = remaining.Where(c => rows.ContainsKey(c.Key)).Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
-            // Target comparisons are bounded by MaxCandidates, not charged against cumulative trials.
-            while (trials < MaxTrials)
+            // Each independent root gets one target comparison outside the cumulative trial budget.
+            while (trials < maxTrials)
             {
                 var c = remaining.FirstOrDefault(p => !attemptsOnTip.Contains(p.Id) && dependencies[p.Id].IsSubsetOf(included) &&
                     (gitOnlyReason is null || !goFailed.Contains(p.Key)));
@@ -446,7 +462,7 @@ internal sealed class MergeOrderService(PrService prs, Action<string> diagnostic
         }
         catch (OperationCanceledException) when (planToken.IsCancellationRequested && !ct.IsCancellationRequested)
         {
-            throw new InvalidOperationException("Local Git planning timed out before merge trials. Narrow the Needs Human filters and retry. No ranks were assigned.");
+            throw new InvalidOperationException("Local Git planning timed out before merge trials. Try fewer PRs per analysis in Settings > Analyze merge order. No ranks were assigned.");
         }
         foreach (var c in candidates.Where(c => !rows.ContainsKey(c.Key)))
             rows[c.Key] = new(c.Key, "notChecked", "Not checked within the analysis budget.", c.Strategy, c.Assumed);
